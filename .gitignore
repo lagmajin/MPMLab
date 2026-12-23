@@ -1,0 +1,7 @@
+build*/
+out*/
+*.ply
+*.mpm
+.vs/
+.vscode/
+CMakeUserPresets.json

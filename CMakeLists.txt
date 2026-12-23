@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.24)
+project(MPMLab VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(MPMLAB_ENABLE_CUDA "Build the CUDA backend when a compiler is found" ON)
+set(MPMLAB_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA architectures, e.g. 89 for RTX 40")
+
+add_library(mpmlab_core STATIC src/solver.cpp)
+target_include_directories(mpmlab_core PUBLIC include)
+
+if(MPMLAB_ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        set(CMAKE_CUDA_STANDARD 17)
+        target_sources(mpmlab_core PRIVATE src/solver.cu)
+        set_target_properties(mpmlab_core PROPERTIES
+            CUDA_ARCHITECTURES "${MPMLAB_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Shared)
+        target_compile_definitions(mpmlab_core PRIVATE MPMLAB_CUDA)
+        set(MPMLAB_HAS_CUDA ON)
+    else()
+        message(STATUS "CUDA compiler not found: CPU reference only")
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_definitions(mpmlab_core PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(mpmlab_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+else()
+    target_compile_options(mpmlab_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+endif()
+
+add_executable(mpmlab src/main.cpp)
+target_link_libraries(mpmlab PRIVATE mpmlab_core)
+
+enable_testing()
+add_executable(test_mpm tests/test_mpm.cpp)
+target_link_libraries(test_mpm PRIVATE mpmlab_core)
+add_test(NAME cpu COMMAND test_mpm)
+if(MPMLAB_HAS_CUDA)
+    add_test(NAME cuda COMMAND test_mpm cuda)
+endif()
