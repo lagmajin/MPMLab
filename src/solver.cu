@@ -89,11 +89,27 @@ __global__ void p2g_kernel(Params p, ParticleView q, long long n, float dt, cons
     if (i < n) p2g(p, q, i, dt, table, AtomicAdd{grid});
 }
 
+struct AtomicSum {
+    double* sums;
+    __device__ void operator()(int slot, double value) const { atomicAdd(&sums[slot], value); }
+};
+
 __global__ void grid_kernel(Params p, Node* grid, const long long* active, long long nodes, float dt,
-                            ColliderSet set) {
-    const long long i = thread_id();
-    if (i < nodes)
-        sparse_grid_node(p, grid[i], active[i / BLOCK_NODES], (int)(i % BLOCK_NODES), dt, set);
+                            ColliderSet set, double* sums) {
+    const long long n = thread_id();
+    if (n >= nodes) return;
+    int i, j, k;
+    sparse_coords(p, active[n / BLOCK_NODES], (int)(n % BLOCK_NODES), i, j, k);
+    grid_node(p, grid[n], i, j, k, dt, set, AtomicSum{sums});
+}
+
+__global__ void body_kernel(Params p, const Node* grid, const long long* active, long long nodes, float dt,
+                            ColliderSet set, double* sums) {
+    const long long n = thread_id();
+    if (n >= nodes) return;
+    int i, j, k;
+    sparse_coords(p, active[n / BLOCK_NODES], (int)(n % BLOCK_NODES), i, j, k);
+    body_node(p, grid[n], i, j, k, dt, set, AtomicSum{sums});
 }
 
 __global__ void g2p_kernel(Params p, ParticleView q, long long n, float dt, const Node* grid,
@@ -115,6 +131,7 @@ public:
         table_.resize((size_t)table_size(p));
         table_.fill_bytes(0xff);  // every entry becomes -1
         counter_.resize(1);
+        sums_.resize(MAX_COLLIDERS * BODY_SUMS);
         reserve(4096);
     }
     void upload(const Particles& q) override {
@@ -140,6 +157,10 @@ public:
         Solver::set_colliders(std::move(c));
         for (size_t i = 0; i < colliders_.size(); ++i) phi_[i].put(colliders_[i].phi);
     }
+    void set_bodies(std::vector<RigidBody> b) override {
+        Solver::set_bodies(std::move(b));
+        for (size_t i = 0; i < bodies_.size(); ++i) body_phi_[i].put(bodies_[i].shape.phi);
+    }
     void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) override {
         push_.put(push);
         damp_.put(damp);
@@ -156,7 +177,7 @@ public:
     }
     void step(double time, float dt) override {
         const long long n = (long long)x_.count;
-        if (!n) return;
+        if (!n) return;  // bodies only move together with particles here
         activate(n);
         if (since_sort_ >= SORT_EVERY) {
             sort(n);
@@ -164,17 +185,46 @@ public:
         }
         ++since_sort_;
         ColliderSet set = collider_views(time, dt);
-        for (int i = 0; i < set.count; ++i) set.item[i].phi = phi_[i].data;
+        for (int i = 0; i < set.count; ++i)
+            set.item[i].phi = set.item[i].body < 0 ? phi_[i].data : body_phi_[set.item[i].body].data;
         const ParticleView q = view();
         const long long nodes = (long long)blocks_ * BLOCK_NODES;
         check(cudaMemset(grid_.data, 0, (size_t)nodes * sizeof(Node)), "clear grid");
         p2g_kernel<<<groups(n), GROUP>>>(params_, q, n, dt, table_.data, grid_.data);
-        grid_kernel<<<groups(nodes), GROUP>>>(params_, grid_.data, active_.data, nodes, dt, set);
+        if (!bodies_.empty()) {
+            sums_.fill_bytes(0);
+            body_kernel<<<groups(nodes), GROUP>>>(params_, grid_.data, active_.data, nodes, dt, set, sums_.data);
+            check(cudaGetLastError(), "body kernel");
+            const std::vector<double> sums = read_sums();
+            for (int c = 0; c < set.count; ++c)
+                if (set.item[c].body >= 0)
+                    predict_body(bodies_[(size_t)set.item[c].body], sums.data() + c * BODY_SUMS, set.item[c]);
+            sums_.fill_bytes(0);
+        }
+        grid_kernel<<<groups(nodes), GROUP>>>(params_, grid_.data, active_.data, nodes, dt, set, sums_.data);
+        if (!bodies_.empty()) {
+            check(cudaGetLastError(), "grid kernel");
+            const std::vector<double> sums = read_sums();
+            for (int c = 0; c < set.count; ++c) {
+                const int b = set.item[c].body;
+                if (b < 0) continue;
+                finish_body(bodies_[(size_t)b], sums.data() + c * BODY_SUMS, params_, dt);
+                const float* phi = set.item[c].phi;
+                set.item[c] = body_view(bodies_[(size_t)b], {0, 0, 0}, dt);  // pose after the step
+                set.item[c].phi = phi;
+                set.item[c].body = b;
+            }
+        }
         g2p_kernel<<<groups(n), GROUP>>>(params_, q, n, dt, grid_.data, table_.data, set);
         check(cudaGetLastError(), "step");
     }
 
 private:
+    std::vector<double> read_sums() const {
+        std::vector<double> s(sums_.count);
+        check(cudaMemcpy(s.data(), sums_.data, s.size() * sizeof(double), cudaMemcpyDeviceToHost), "body sums");
+        return s;
+    }
     ParticleView view() const {
         return {x_.data, v_.data, C_.data, F_.data, state_.data, material_.data,
                 push_.count == x_.count ? push_.data : nullptr, damp_.count == x_.count ? damp_.data : nullptr,
@@ -252,7 +302,8 @@ private:
     Buffer<int> id_, material_, order_, table_, bins_, counter_;
     Buffer<long long> active_;
     Buffer<Node> grid_;
-    Buffer<float> phi_[MAX_COLLIDERS];
+    Buffer<float> phi_[MAX_COLLIDERS], body_phi_[MAX_COLLIDERS];
+    Buffer<double> sums_;
 };
 
 }  // namespace

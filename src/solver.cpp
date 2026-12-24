@@ -41,13 +41,22 @@ Params make_params(Vec3 size, float dx, const std::vector<Material>& materials) 
 }
 
 void Solver::set_colliders(std::vector<Collider> c) {
-    if (c.size() > MAX_COLLIDERS) throw std::invalid_argument("too many colliders");
+    if (c.size() + bodies_.size() > MAX_COLLIDERS) throw std::invalid_argument("too many colliders");
     colliders_ = std::move(c);
+}
+
+void Solver::set_bodies(std::vector<RigidBody> b) {
+    if (b.size() + colliders_.size() > MAX_COLLIDERS) throw std::invalid_argument("too many colliders");
+    bodies_ = std::move(b);
 }
 
 ColliderSet Solver::collider_views(double time, double dt) const {
     ColliderSet s{};
     for (const Collider& c : colliders_) s.item[s.count++] = c.view(time, dt);
+    for (size_t b = 0; b < bodies_.size(); ++b) {
+        s.item[s.count] = body_view(bodies_[b], params_.gravity, (float)dt);
+        s.item[s.count++].body = (int)b;
+    }
     return s;
 }
 
@@ -57,13 +66,18 @@ int Solver::advance(double time, double seconds) {
     while (end - time > 1e-9) {
         float speed = max_signal();
         if (!std::isfinite(speed)) throw std::runtime_error("simulation diverged");
-        if (speed <= 0) return steps;  // no particles
+        if (speed <= 0 && bodies_.empty()) return steps;  // nothing moves
+        speed = std::max(speed, 1e-3f);
         // A collider may not cross 0.4 of a cell either; look one long step ahead.
         const double probe = std::min(end - time, 0.4 * params_.dx / speed);
         const float grains = speed;
         for (const Collider& c : colliders_) {
             const ColliderView w = c.view(time, probe);
             speed = std::max(speed, grains + length(w.v) + length(w.omega) * c.radius);
+        }
+        for (const RigidBody& b : bodies_) {
+            const Vec3 v = b.v + params_.gravity * (float)probe;
+            speed = std::max(speed, grains + length(v) + length(b.omega()) * b.shape.radius);
         }
         // 0.4 of a cell per step for the material wave and the motion together.
         const double limit = 0.4 * params_.dx / speed;
@@ -104,7 +118,7 @@ public:
         const long long n = (long long)q_.size();
         if (push_.size() == q_.size()) q.push = push_.data();
         if (damp_.size() == q_.size()) q.damp = damp_.data();
-        const ColliderSet set = collider_views(time, dt);
+        ColliderSet set = collider_views(time, dt);
         const int* table = table_.empty() ? nullptr : table_.data();
         if (table) {
             for (long long b : active_) table_[(size_t)b] = -1;
@@ -124,15 +138,39 @@ public:
                 Node& g = grid[k];
                 g.px += a.px; g.py += a.py; g.pz += a.pz; g.m += a.m;
             });
-        if (table) {
-            for (size_t s = 0; s < active_.size(); ++s)
-                for (int k = 0; k < BLOCK_NODES; ++k)
-                    sparse_grid_node(params_, grid[s * BLOCK_NODES + k], active_[s], k, dt, set);
-        } else {
-            for (int k = 0; k < params_.nz; ++k)
-                for (int j = 0; j < params_.ny; ++j)
-                    for (int i = 0; i < params_.nx; ++i)
-                        grid_node(params_, grid[node_index(params_, i, j, k)], i, j, k, dt, set);
+        // Calls fn(node, i, j, k) for every node in use.
+        auto for_nodes = [&](auto fn) {
+            if (table) {
+                for (size_t s = 0; s < active_.size(); ++s)
+                    for (int m = 0; m < BLOCK_NODES; ++m) {
+                        int i, j, k;
+                        sparse_coords(params_, active_[s], m, i, j, k);
+                        fn(grid[s * BLOCK_NODES + m], i, j, k);
+                    }
+            } else {
+                for (int k = 0; k < params_.nz; ++k)
+                    for (int j = 0; j < params_.ny; ++j)
+                        for (int i = 0; i < params_.nx; ++i)
+                            fn(grid[node_index(params_, i, j, k)], i, j, k);
+            }
+        };
+        double sums[MAX_COLLIDERS * BODY_SUMS] = {};
+        auto add = [&sums](int slot, double value) { sums[slot] += value; };
+        if (!bodies_.empty()) {
+            for_nodes([&](const Node& g, int i, int j, int k) { body_node(params_, g, i, j, k, dt, set, add); });
+            for (int c = 0; c < set.count; ++c)
+                if (set.item[c].body >= 0)
+                    predict_body(bodies_[(size_t)set.item[c].body], sums + c * BODY_SUMS, set.item[c]);
+        }
+        for_nodes([&](Node& g, int i, int j, int k) { grid_node(params_, g, i, j, k, dt, set, add); });
+        for (int c = 0; c < set.count; ++c) {
+            const int b = set.item[c].body;
+            if (b < 0) continue;
+            finish_body(bodies_[(size_t)b], sums + c * BODY_SUMS, params_, dt);
+            const float* phi = set.item[c].phi;
+            set.item[c] = body_view(bodies_[(size_t)b], {0, 0, 0}, dt);  // pose after the step, for g2p
+            set.item[c].phi = phi;
+            set.item[c].body = b;
         }
         for (long long i = 0; i < n; ++i) g2p(params_, q, i, dt, grid, table, set);
     }

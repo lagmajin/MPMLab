@@ -10,7 +10,7 @@ endif()
 option(MPMLAB_ENABLE_CUDA "Build the CUDA backend when a compiler is found" ON)
 set(MPMLAB_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA architectures, e.g. 89 for RTX 40")
 
-add_library(mpmlab_core STATIC src/solver.cpp src/mesh.cpp src/vdb.cpp src/renderer.cpp src/dust.cpp src/water.cpp)
+add_library(mpmlab_core STATIC src/solver.cpp src/mesh.cpp src/vdb.cpp src/renderer.cpp src/dust.cpp src/water.cpp src/body.cpp)
 target_include_directories(mpmlab_core PUBLIC include)
 
 if(MPMLAB_ENABLE_CUDA)

@@ -146,16 +146,53 @@ MPM_HD float signal_speed(const Params& p, const ParticleView& q, long long n) {
     return length(q.v[n]) + wave_speed(p.materials[q.material[n]], q.state[n], p.dx);
 }
 
+MPM_HD Vec3 node_position(const Params& p, int i, int j, int k) {
+    return {(i - PAD) * p.dx, (j - PAD) * p.dx, (k - PAD) * p.dx};
+}
+
+// What a node adds to the implicit velocity solve of the bodies it is inside.
+// Call before grid_node, while the node still holds momentum. add(slot, value).
+template <class Add>
+MPM_HD void body_node(const Params& p, const Node& g, int i, int j, int k, float dt,
+                      const ColliderSet& set, Add add) {
+    if (g.m <= 0) return;
+    const Vec3 v = Vec3{g.px, g.py, g.pz} * (1.0f / g.m) + p.gravity * dt;
+    const Vec3 x = node_position(p, i, j, k);
+    for (int c = 0; c < set.count; ++c) {
+        if (set.item[c].body < 0) continue;
+        Vec3 n;
+        if (sample(set.item[c], x, n) >= 0 || !(dot(n, n) > 0)) continue;
+        if (dot(v - velocity_at(set.item[c], x), n) >= 0) continue;
+        const Vec3 rn = cross(x - set.item[c].T, n);
+        const float J[6] = {n.x, n.y, n.z, rn.x, rn.y, rn.z};
+        int slot = c * BODY_SUMS;
+        for (int a = 0; a < 6; ++a)
+            for (int b = a; b < 6; ++b) add(slot++, (double)g.m * J[a] * J[b]);
+        for (int a = 0; a < 6; ++a) add(slot++, (double)g.m * J[a] * dot(n, v));
+    }
+}
+
+struct NoSink { MPM_HD void operator()(int, double) const {} };
+
+// add(slot, value) receives the impulse each body takes from this node.
+template <class Add>
 MPM_HD void grid_node(const Params& p, Node& g, int i, int j, int k, float dt,
-                      const ColliderSet& set) {
+                      const ColliderSet& set, Add add) {
     if (g.m <= 0) return;
     Vec3 v = Vec3{g.px, g.py, g.pz} * (1.0f / g.m) + p.gravity * dt;
-    const Vec3 x = {(i - PAD) * p.dx, (j - PAD) * p.dx, (k - PAD) * p.dx};
+    const Vec3 x = node_position(p, i, j, k);
     for (int c = 0; c < set.count; ++c) {
+        const Vec3 before = v;
         Vec3 n;
         if (sample(set.item[c], x, n) >= 0) continue;
         const Vec3 u = velocity_at(set.item[c], x);
         v = dot(n, n) > 0 ? u + contact(v - u, n, set.item[c].friction) : u;
+        if (set.item[c].body >= 0) {
+            const Vec3 J = (before - v) * g.m, A = cross(x - set.item[c].T, J);
+            const int slot = c * BODY_SUMS + 27;
+            add(slot, J.x); add(slot + 1, J.y); add(slot + 2, J.z);
+            add(slot + 3, A.x); add(slot + 4, A.y); add(slot + 5, A.z);
+        }
     }
     if (p.walls) {
         const float f = p.wall_friction;
@@ -198,14 +235,12 @@ MPM_HD void g2p(const Params& p, const ParticleView& q, long long n, float dt, c
     q.x[n] = x; q.v[n] = v; q.C[n] = C;
 }
 
-// Updates node n (0..63) of the slot that holds `block`.
-MPM_HD void sparse_grid_node(const Params& p, Node& g, long long block, int n, float dt,
-                             const ColliderSet& set) {
+// Grid coordinates of node n (0..63) of the slot that holds `block`.
+MPM_HD void sparse_coords(const Params& p, long long block, int n, int& i, int& j, int& k) {
     const long long bx = block_count(p.nx), by = block_count(p.ny);
-    const int i = (int)(block % bx) * 4 + (n & 3);
-    const int j = (int)(block / bx % by) * 4 + ((n >> 2) & 3);
-    const int k = (int)(block / (bx * by)) * 4 + (n >> 4);
-    grid_node(p, g, i, j, k, dt, set);
+    i = (int)(block % bx) * 4 + (n & 3);
+    j = (int)(block / bx % by) * 4 + ((n >> 2) & 3);
+    k = (int)(block / (bx * by)) * 4 + (n >> 4);
 }
 
 }  // namespace mpm

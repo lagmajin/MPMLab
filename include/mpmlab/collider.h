@@ -15,6 +15,7 @@ struct ColliderView {
     Vec3 T;
     Vec3 v, omega;     // rigid motion over the step, omega about T
     float friction;
+    int body;          // >= 0 if the material pushes it back
 };
 
 struct ColliderSet { int count; ColliderView item[MAX_COLLIDERS]; };
@@ -27,6 +28,10 @@ MPM_HD Vec3 mul_t(const Mat3& a, Vec3 v) {
             a.m[0][1] * v.x + a.m[1][1] * v.y + a.m[2][1] * v.z,
             a.m[0][2] * v.x + a.m[1][2] * v.y + a.m[2][2] * v.z};
 }
+
+// Per collider slot: 21 of sum m J J^T (upper), 6 of sum m J (n.v) and 6 of
+// impulse and angular impulse delivered.
+constexpr int BODY_SUMS = 33;
 
 // Distance at world point x. The unit world normal is zero where the field is
 // flat, which happens deeper inside than `band`.

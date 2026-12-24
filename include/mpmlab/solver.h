@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 
+#include "mpmlab/body.h"
 #include "mpmlab/kernels.h"
 #include "mpmlab/mesh.h"
 
@@ -42,7 +43,11 @@ public:
     // Outside influence per particle, in upload order, until the next call:
     // acceleration and dampness. Empty vectors switch them off.
     virtual void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) = 0;
+    // Kinematic colliders and rigid bodies share MAX_COLLIDERS slots.
     virtual void set_colliders(std::vector<Collider> c);
+    virtual void set_bodies(std::vector<RigidBody> b);
+    // The bodies as the last step left them, in host memory.
+    const std::vector<RigidBody>& bodies() const { return bodies_; }
     // Advances from `time` by `seconds` with CFL-limited steps. Returns the count.
     int advance(double time, double seconds);
 
@@ -51,6 +56,7 @@ protected:
     ColliderSet collider_views(double time, double dt) const;
     Params params_;
     std::vector<Collider> colliders_;
+    std::vector<RigidBody> bodies_;
 };
 
 // Dense by default. The sparse layout matches the CUDA backend.

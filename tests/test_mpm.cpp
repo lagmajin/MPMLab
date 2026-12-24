@@ -207,6 +207,75 @@ static void test_sdf() {
     check(spin < 1e-3, "collider pose and velocity error", spin);
 }
 
+// Rigid bodies and the material push each other (docs/theory/04).
+static void test_bodies() {
+    const float r = 0.1f, pi = 3.14159265f;
+    RigidBody ball = make_body(sphere_mesh(r, 48), 0.02f, 2000);
+    const double mass = 2000 * 4.0 / 3 * pi * r * r * r, inertia = 0.4 * mass * r * r;
+    check(std::fabs(ball.mass / mass - 1) < 0.01, "sphere mass from the mesh", ball.mass / mass);
+    check(std::fabs(ball.inertia.m[1][1] / inertia - 1) < 0.02, "sphere inertia from the mesh",
+          ball.inertia.m[1][1] / inertia);
+
+    // A spinning ball thrown into a floating block: nothing may be created.
+    Params p = make_params({1, 1, 1}, 0.04f, make_sand(4e5f, 0.3f, 35));
+    p.walls = 0;
+    p.gravity = {0, 0, 0};
+    Particles q;
+    fill_box(q, p, {0.4f, 0.36f, 0.36f}, {0.24f, 0.28f, 0.28f}, 9);
+    ball.x = {0.27f, 0.53f, 0.5f};
+    ball.v = {2, 0, 0};
+    ball.spin({0, 0, 8});
+    auto total = [&](const Particles& g, const RigidBody& b, double P[3], double L[3]) {
+        momentum(p, g, P, L);
+        const double v[3] = {b.v.x, b.v.y, b.v.z}, x[3] = {b.x.x, b.x.y, b.x.z}, own[3] = {b.L.x, b.L.y, b.L.z};
+        for (int a = 0; a < 3; ++a) {
+            const int i = (a + 1) % 3, j = (a + 2) % 3;
+            P[a] += b.mass * v[a];
+            L[a] += b.mass * (x[i] * v[j] - x[j] * v[i]) + own[a];
+        }
+    };
+    double P0[3], L0[3], P1[3], L1[3];
+    total(q, ball, P0, L0);
+    auto s = make(p);
+    s->set_bodies({ball});
+    s->upload(q);
+    s->advance(0, 0.15);
+    s->download(q);
+    total(q, s->bodies()[0], P1, L1);
+    double dp = 0, dl = 0, sp = 0, sl = 0;
+    for (int a = 0; a < 3; ++a) {
+        dp += std::fabs(P1[a] - P0[a]); sp += std::fabs(P0[a]);
+        dl += std::fabs(L1[a] - L0[a]); sl += std::fabs(L0[a]);
+    }
+    const double kept = s->bodies()[0].v.x / 2;
+    check(kept < 0.9, "the ball is slowed by the sand (speed share)", kept);
+    check(dp / sp < 1e-4, "momentum shared with a body, drift", dp / sp);
+    check(dl / sl < 1e-2, "angular momentum shared with a body, drift", dl / sl);
+
+    // Balls laid on a bed: the heavy one sinks deeper, the light one must rest
+    // on top without ringing even though grains outweigh it.
+    const Params bed = make_params({0.8f, 0.5f, 0.8f}, 0.04f, make_sand(4e5f, 0.3f, 33));
+    Particles sand;
+    fill_box(sand, bed, {0, 0, 0}, {0.8f, 0.2f, 0.8f}, 12);
+    float height[2], speed[2];
+    const float density[2] = {100, 6000};
+    for (int i = 0; i < 2; ++i) {
+        RigidBody b = make_body(sphere_mesh(r, 32), 0.02f, density[i]);
+        b.x = {0.4f, 0.2f + r, 0.4f};
+        auto t = make(bed);
+        t->set_bodies({b});
+        t->upload(sand);
+        t->advance(0, 0.8);
+        height[i] = t->bodies()[0].x.y;
+        speed[i] = length(t->bodies()[0].v);
+    }
+    std::printf("      center after 0.8 s: light %.3f, heavy %.3f m (surface 0.2, radius %.2f)\n",
+                height[0], height[1], r);
+    check(height[0] - height[1] > 0.03f, "the heavy ball sinks deeper (m)", height[0] - height[1]);
+    check(height[0] > 0.2f + 0.5f * r, "the light ball stays on the surface (m)", height[0]);
+    check(speed[0] < 0.05f && speed[1] < 0.15f, "both balls come to rest (m/s)", std::max(speed[0], speed[1]));
+}
+
 // The sparse layout must reproduce the dense grid exactly.
 static void test_sparse() {
     const Params p = four_materials();
@@ -448,6 +517,7 @@ int main(int argc, char** argv) {
         test_conservation();
         test_materials();
         test_colliders();
+        test_bodies();
         test_collapse();
         if (use_cuda) test_cuda_matches_cpu();
     } catch (const std::exception& e) {

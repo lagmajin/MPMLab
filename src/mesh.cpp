@@ -200,6 +200,7 @@ ColliderView Collider::view(double time, double dt) const {
     c.nx = nx; c.ny = ny; c.nz = nz;
     c.origin = origin;
     c.h = h; c.band = band; c.friction = friction;
+    c.body = -1;
     c.R = {{{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
             {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
             {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}}};
