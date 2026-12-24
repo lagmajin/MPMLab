@@ -70,6 +70,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 沈む球と雪の跡
 
+![沈む球](docs/balls.jpg)
+
 `mpmdrop` は、重い球(石ほどの密度)と軽い球(木ほどの密度)を、雪と砂の床へ
 投げ込みます。球は材料を押し、材料に押し返されます。
 
