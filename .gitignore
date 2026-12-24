@@ -5,3 +5,7 @@ out*/
 .vs/
 .vscode/
 CMakeUserPresets.json
+*.mp4
+*.mp4.log
+*_frames/
+gpu_run.log

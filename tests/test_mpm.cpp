@@ -6,6 +6,7 @@
 #include <string>
 
 #include "mpmlab/solver.h"
+#include "mpmlab/water.h"
 
 using namespace mpm;
 
@@ -18,6 +19,15 @@ static void check(bool ok, const char* name, double value) {
 static bool use_cuda = false;
 static std::unique_ptr<Solver> make(const Params& p) {
     return use_cuda ? make_cuda_solver(p) : make_cpu_solver(p);
+}
+
+static Params four_materials() {
+    return make_params({0.8f, 0.6f, 0.8f}, 0.05f,
+                       std::vector<Material>{make_sand(), make_snow(), make_mud(), make_water()});
+}
+// A column with one layer of each material.
+static void fill_layers(Particles& q, const Params& p) {
+    for (int m = 0; m < 4; ++m) fill_box(q, p, {0.3f, 0.1f * m, 0.3f}, {0.2f, 0.1f, 0.2f}, 7 + m, m);
 }
 
 static void test_svd() {
@@ -42,7 +52,7 @@ static void test_svd() {
 }
 
 static void test_projection() {
-    const SandParams p = make_sand(1e6f, 0.3f, 35);
+    const Material p = make_sand(1e6f, 0.3f, 35);
     std::mt19937 rng(2);
     std::uniform_real_distribution<float> d(-0.02f, 0.015f);
     double volume_error = 0, yield = -1;
@@ -65,17 +75,18 @@ static void momentum(const Params& p, const Particles& q, double P[3], double L[
     for (int a = 0; a < 3; ++a) P[a] = L[a] = 0;
     const double D = p.dx * p.dx / 4.0;
     for (size_t i = 0; i < q.size(); ++i) {
+        const double mass = p.volume * p.materials[q.material[i]].density;
         const double x[3] = {q.x[i].x, q.x[i].y, q.x[i].z}, v[3] = {q.v[i].x, q.v[i].y, q.v[i].z};
         for (int a = 0; a < 3; ++a) {
             const int b = (a + 1) % 3, c = (a + 2) % 3;
-            P[a] += p.mass * v[a];
-            L[a] += p.mass * (x[b] * v[c] - x[c] * v[b] + D * (q.C[i].m[c][b] - q.C[i].m[b][c]));
+            P[a] += mass * v[a];
+            L[a] += mass * (x[b] * v[c] - x[c] * v[b] + D * (q.C[i].m[c][b] - q.C[i].m[b][c]));
         }
     }
 }
 
 static void test_conservation() {
-    Params p = make_params({1, 1, 1}, 0.05f, 1600, make_sand(1e6f, 0.3f, 35));
+    Params p = make_params({1, 1, 1}, 0.05f, make_sand(1e6f, 0.3f, 35));
     p.walls = 0;
     p.gravity = {0, 0, 0};
     Particles q;
@@ -88,7 +99,7 @@ static void test_conservation() {
     momentum(p, q, P0, L0);
     auto s = make(p);
     s->upload(q);
-    s->advance(0.05f);
+    s->advance(0, 0.05);
     s->download(q);
     momentum(p, q, P1, L1);
     double dp = 0, dl = 0, sp = 0, sl = 0;
@@ -104,21 +115,21 @@ static void test_conservation() {
     fill_box(f, p, {0.35f, 0.5f, 0.35f}, {0.3f, 0.3f, 0.3f}, 3);
     auto g = make(p);
     g->upload(f);
-    g->advance(0.1f);
+    g->advance(0, 0.1);
     g->download(f);
     momentum(p, f, P1, L1);
-    const double v = P1[1] / (p.mass * f.size());
+    const double v = P1[1] / (p.volume * p.materials[0].density * f.size());
     check(std::fabs(v + 0.981) < 1e-3, "free-fall speed after 0.1 s", v);
 }
 
 struct Pile { double runout, height; };
 static Pile collapse(float dx, float friction, Particles* final = nullptr) {
-    const Params p = make_params({1.6f, 0.6f, 1.6f}, dx, 1600, make_sand(1e6f, 0.3f, friction));
+    const Params p = make_params({1.6f, 0.6f, 1.6f}, dx, make_sand(1e6f, 0.3f, friction));
     Particles q;
     fill_box(q, p, {0.6f, 0, 0.6f}, {0.4f, 0.4f, 0.4f}, 731);
     auto s = make(p);
     s->upload(q);
-    s->advance(1.0f);
+    s->advance(0, 1.0);
     s->download(q);
     std::vector<double> r, h;
     for (Vec3 x : q.x) {
@@ -141,23 +152,271 @@ static void test_collapse() {
     check(change < 0.12, "runout change with resolution", change);
 }
 
+static Mesh sphere_mesh(float r, int n) {
+    Mesh m;
+    for (int j = 0; j <= n; ++j)
+        for (int i = 0; i < 2 * n; ++i) {
+            const double a = 3.14159265358979 * j / n, b = 3.14159265358979 * i / n;
+            m.vertices.push_back({(float)(r * std::sin(a) * std::cos(b)), (float)(r * std::cos(a)),
+                                  (float)(r * std::sin(a) * std::sin(b))});
+        }
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < 2 * n; ++i) {
+            const int a = j * 2 * n + i, b = j * 2 * n + (i + 1) % (2 * n);
+            m.indices.insert(m.indices.end(), {a, b, a + 2 * n, b, b + 2 * n, a + 2 * n});
+        }
+    return m;
+}
+
+static Mesh box_mesh(Vec3 h) {
+    Mesh m;
+    for (int i = 0; i < 8; ++i)
+        m.vertices.push_back({i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z});
+    m.indices = {0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4,
+                 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5};
+    return m;
+}
+
+static Collider moving_ball(float dx) {
+    Collider c = make_collider(sphere_mesh(0.12f, 24), dx);
+    const float s = std::sin(0.25f), w = std::cos(0.25f);
+    c.motion = {{0, {0.2f, 0.15f, 0.4f}, {0, 0, 0, 1}}, {0.1, {0.35f, 0.15f, 0.4f}, {0, 0, s, w}}};
+    return c;
+}
+
+static void test_sdf() {
+    const float r = 0.2f, h = 0.02f;
+    Collider c = make_collider(sphere_mesh(r, 48), h);
+    const float s = std::sqrt(0.5f);  // 90 degrees about z in 0.5 s, moving at 0.4 m/s
+    c.motion = {{0, {1, 0, 0}, {0, 0, 0, 1}}, {0.5, {1.2f, 0, 0}, {0, 0, s, s}}};
+    const ColliderView v = c.view(0.2, 0.05);
+    std::mt19937 rng(4);
+    std::uniform_real_distribution<float> d(-0.27f, 0.27f);
+    double worst = 0, tilt = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const Vec3 l = {d(rng), d(rng), d(rng)};
+        const double exact = length(l) - r;
+        if (std::fabs(exact) > 2 * h) continue;
+        Vec3 n;
+        worst = std::max(worst, std::fabs(sample(v, v.T + l, n) - exact));
+        tilt = std::max(tilt, 1.0 - dot(n, l) / length(l));
+    }
+    check(worst < 0.1 * h, "sphere SDF error (m)", worst);
+    check(tilt < 0.02, "sphere SDF normal error (1 - cos)", tilt);
+    const double spin = std::fabs(v.omega.z - 3.14159265) + std::fabs(v.v.x - 0.4) + std::fabs(v.T.x - 1.1);
+    check(spin < 1e-3, "collider pose and velocity error", spin);
+}
+
+// The sparse layout must reproduce the dense grid exactly.
+static void test_sparse() {
+    const Params p = four_materials();
+    Particles q, a, b;
+    fill_layers(q, p);
+    for (int sparse = 0; sparse < 2; ++sparse) {
+        auto s = make_cpu_solver(p, sparse == 1);
+        s->set_colliders({moving_ball(p.dx)});
+        s->upload(q);
+        s->advance(0, 0.1);
+        s->download(sparse ? b : a);
+    }
+    const bool same = !std::memcmp(a.x.data(), b.x.data(), a.size() * sizeof(Vec3)) &&
+                      !std::memcmp(a.F.data(), b.F.data(), a.size() * sizeof(Mat3));
+    check(same, "sparse grid equals dense grid", same);
+}
+
+static void test_colliders() {
+    // A plate sweeps a pile sideways: nothing may stay inside or behind it.
+    const float dx = 0.04f;
+    const Params p = make_params({1.6f, 0.6f, 0.4f}, dx, make_sand(1e6f, 0.3f, 35));
+    Particles q;
+    fill_box(q, p, {0.4f, 0, 0}, {0.3f, 0.2f, 0.4f}, 5);
+    Collider plate = make_collider(box_mesh({0.08f, 0.4f, 0.4f}), dx / 2);
+    plate.motion = {{0, {0.24f, 0.3f, 0.2f}, {0, 0, 0, 1}}, {0.5, {0.74f, 0.3f, 0.2f}, {0, 0, 0, 1}}};
+    auto s = make(p);
+    s->set_colliders({plate});
+    s->upload(q);
+    s->advance(0, 0.5);
+    s->download(q);
+    float back = 10;
+    for (Vec3 x : q.x) back = std::min(back, x.x);
+    check(back > 0.82f - 0.25f * dx, "plate face at 0.82 m, rearmost grain (m)", back);
+
+    // Sand resting on a slow, rough conveyor is carried along with it.
+    Particles r;
+    fill_box(r, p, {0.4f, 0.2f, 0.12f}, {0.16f, 0.08f, 0.16f}, 6);
+    Collider belt = make_collider(box_mesh({0.4f, 0.1f, 0.2f}), dx / 2);
+    belt.friction = 0.9f;
+    belt.motion = {{0, {0.5f, 0.1f, 0.2f}, {0, 0, 0, 1}}, {1.0, {0.8f, 0.1f, 0.2f}, {0, 0, 0, 1}}};
+    auto b = make(p);
+    b->set_colliders({belt});
+    b->upload(r);
+    b->advance(0, 0.6);
+    b->download(r);
+    double mean = 0;
+    for (Vec3 v : r.v) mean += v.x / r.size();
+    check(std::fabs(mean - 0.3) < 0.03, "sand speed on a 0.3 m/s conveyor", mean);
+}
+
+// Steady simple shear must give the Bingham law, stress = yield + viscosity * rate.
+static void test_mud_flow() {
+    const Material p = make_mud(200, 20);
+    const float rate = 5, dt = 1e-4f;
+    Mat3 F = identity3(), tau = zero3(), C = zero3(), A = identity3();
+    C.m[0][1] = rate;
+    A.m[0][1] = rate * dt;
+    float state = 0;
+    for (int i = 0; i < 5000; ++i) {
+        F = mul(A, F);
+        tau = update_stress(p, C, dt, F, state);
+    }
+    check(std::fabs(tau.m[0][1] - 300) < 3, "mud stress in steady shear, 300 Pa expected", tau.m[0][1]);
+}
+
+static void test_materials() {
+    // Water settles to a level pool that keeps its volume.
+    {
+        Params p = make_params({0.6f, 0.6f, 0.3f}, 0.03f, make_water());
+        p.wall_friction = 0;
+        Particles q;
+        fill_box(q, p, {0, 0, 0}, {0.3f, 0.36f, 0.3f}, 8);
+        auto s = make(p);
+        s->upload(q);
+        s->advance(0, 5);
+        s->download(q);
+        double left = 0, right = 0, mean = 0;
+        int nl = 0, nr = 0;
+        for (Vec3 x : q.x) {
+            mean += x.y / q.size();
+            if (x.x < 0.15f) { left += x.y; ++nl; }
+            if (x.x > 0.45f) { right += x.y; ++nr; }
+        }
+        check(std::fabs(mean / 0.09 - 1) < 0.08, "pool center height, 0.09 m expected", mean);
+        check(std::fabs(left / nl - right / nr) < 0.01, "pool level difference (m)", left / nl - right / nr);
+    }
+    // The same column in each solid: water-like flow is excluded, and mud with
+    // a yield stress above the load stands while weak mud slumps.
+    auto height = [](Material m) {
+        const Params p = make_params({1.2f, 0.6f, 1.2f}, 0.04f, m);
+        Particles q;
+        fill_box(q, p, {0.48f, 0, 0.48f}, {0.24f, 0.4f, 0.24f}, 9);
+        auto s = make(p);
+        s->upload(q);
+        s->advance(0, 0.6);
+        s->download(q);
+        std::vector<float> h;
+        for (Vec3 x : q.x) h.push_back(x.y);
+        std::sort(h.begin(), h.end());
+        return (double)h[h.size() * 98 / 100];
+    };
+    const double sand = height(make_sand()), snow = height(make_snow());
+    const double weak = height(make_mud(100, 10)), stiff = height(make_mud(8000, 10));
+    std::printf("      column height: sand %.3f, snow %.3f, mud 100 Pa %.3f, mud 8 kPa %.3f m\n",
+                sand, snow, weak, stiff);
+    check(snow > sand + 0.05, "snow stands higher than sand", snow - sand);
+    check(stiff > 0.37 && weak < 0.25, "mud yield stress decides the slump", stiff - weak);
+
+    // Materials meet on the grid: momentum is exchanged but not lost.
+    Params p = make_params({1.2f, 0.6f, 0.6f}, 0.04f,
+                           std::vector<Material>{make_sand(), make_snow(), make_mud(), make_water()});
+    p.walls = 0;
+    p.gravity = {0, 0, 0};
+    Particles q;
+    for (int m = 0; m < 4; ++m)
+        fill_box(q, p, {0.2f + 0.2f * m, 0.2f, 0.2f}, {0.16f, 0.16f, 0.16f}, 20 + m, m);
+    for (size_t i = 0; i < q.size(); ++i) q.v[i] = {2 - 1.3f * q.material[i], 0.1f, 0};
+    double P0[3], L0[3], P1[3], L1[3];
+    momentum(p, q, P0, L0);
+    const std::vector<int> before = q.material;
+    auto s = make(p);
+    s->upload(q);
+    s->advance(0, 0.1);
+    s->download(q);
+    momentum(p, q, P1, L1);
+    double drift = 0, size = 0, slowest = 1e9;
+    for (int a = 0; a < 3; ++a) { drift += std::fabs(P1[a] - P0[a]); size += std::fabs(P0[a]); }
+    for (size_t i = 0; i < q.size(); ++i)
+        if (q.material[i] == 0) slowest = std::min(slowest, (double)q.v[i].x);
+    check(drift / size < 1e-4 && before == q.material, "momentum drift in a four-material hit", drift / size);
+    check(slowest < 1.5, "sand is slowed by what it hits (m/s)", slowest);
+}
+
+static void test_water() {
+    const Params p = make_params({0.8f, 0.4f, 0.4f}, 0.04f, make_sand());
+    std::vector<Vec3> push;
+    std::vector<float> immersed;
+    // Drag alone: what the water loses is what the sand is told to gain.
+    {
+        Water w(p.size, 0.04f, false);
+        w.gravity = {0, 0, 0};
+        w.iterations = 0;
+        w.fill_box({0.2f, 0.08f, 0.08f}, {0.32f, 0.2f, 0.2f}, {2, 0.3f, -0.4f}, 1);
+        Particles q;
+        fill_box(q, p, {0.32f, 0.12f, 0.08f}, {0.12f, 0.2f, 0.2f}, 2);
+        const float dt = 0.004f;
+        double before[3] = {0, 0, 0}, after[3] = {0, 0, 0}, error = 0, gain = 0;
+        auto sum = [&](double* s) {
+            for (const WaterParticle& d : w.particles()) { s[0] += d.v.x; s[1] += d.v.y; s[2] += d.v.z; }
+            for (int a = 0; a < 3; ++a) s[a] *= w.particle_mass();
+        };
+        sum(before);
+        w.step(dt, p, q, push, immersed);
+        sum(after);
+        const double m = p.volume * p.materials[0].density;
+        double given[3] = {0, 0, 0};
+        for (Vec3 a : push) { given[0] += m * a.x * dt; given[1] += m * a.y * dt; given[2] += m * a.z * dt; }
+        for (int a = 0; a < 3; ++a) { error += std::fabs(before[a] - after[a] - given[a]); gain += std::fabs(given[a]); }
+        check(gain > 0.1 && error / gain < 1e-3, "drag returns the water's momentum to the sand", error / gain);
+    }
+    // A dam break settles to a level pool of the same volume.
+    {
+        Water w({0.8f, 0.4f, 0.2f}, 0.04f, false);
+        w.fill_box({0, 0, 0}, {0.4f, 0.24f, 0.2f}, {0, 0, 0}, 3);
+        const Particles none;
+        for (int i = 0; i < 1600; ++i) w.step(0.005f, p, none, push, immersed);
+        double mean = 0;
+        for (const WaterParticle& d : w.particles()) mean += d.x.y / w.particles().size();
+        check(std::fabs(mean - 0.06) < 0.008, "FLIP pool center height, 0.06 m expected", mean);
+        check(w.max_speed() < 0.35, "FLIP pool comes to rest (m/s)", w.max_speed());
+    }
+    // Damp sand stands as a wall; dry and flooded sand does not.
+    auto height = [](float dampness) {
+        Material m = make_sand();
+        m.cohesion = 2000;
+        const Params b = make_params({0.8f, 0.4f, 0.4f}, 0.03f, m);
+        Particles q;
+        fill_box(q, b, {0.33f, 0, 0.12f}, {0.15f, 0.27f, 0.15f}, 4);
+        auto s = make(b);
+        s->upload(q);
+        s->set_coupling({}, std::vector<float>(q.size(), dampness));
+        s->advance(0, 0.5);
+        s->download(q);
+        std::vector<float> h;
+        for (Vec3 x : q.x) h.push_back(x.y);
+        std::sort(h.begin(), h.end());
+        return (double)h[h.size() * 98 / 100];
+    };
+    const double dry = height(0), damp = height(0.25f), flooded = height(1);
+    std::printf("      wall height: dry %.3f, damp %.3f, flooded %.3f m\n", dry, damp, flooded);
+    check(damp > 0.24 && dry < 0.2 && flooded < 0.2, "only damp sand holds a wall", damp - dry);
+}
+
 static void test_checkpoint() {
     State s;
-    s.params = make_params({0.8f, 0.6f, 0.8f}, 0.05f, 1600, make_sand(1e6f, 0.3f, 35));
-    fill_box(s.particles, s.params, {0.3f, 0, 0.3f}, {0.2f, 0.4f, 0.2f}, 7);
+    s.params = four_materials();
+    fill_layers(s.particles, s.params);
     auto a = make_cpu_solver(s.params);
     a->upload(s.particles);
-    a->advance(0.05f);
+    a->advance(0, 0.05);
     a->download(s.particles);
     s.frame = 3;
     save_checkpoint("test_state.mpm", s);
-    a->advance(0.05f);
+    a->advance(0, 0.05);
     Particles expected, got;
     a->download(expected);
     const State r = load_checkpoint("test_state.mpm");
     auto b = make_cpu_solver(r.params);
     b->upload(r.particles);
-    b->advance(0.05f);
+    b->advance(0, 0.05);
     b->download(got);
     std::remove("test_state.mpm");
     const bool same = r.frame == 3 && got.size() == expected.size() &&
@@ -167,13 +426,15 @@ static void test_checkpoint() {
 }
 
 static void test_cuda_matches_cpu() {
-    const Params p = make_params({0.8f, 0.6f, 0.8f}, 0.05f, 1600, make_sand(1e6f, 0.3f, 35));
+    const Params p = four_materials();
     Particles q, a, b;
-    fill_box(q, p, {0.3f, 0, 0.3f}, {0.2f, 0.4f, 0.2f}, 7);
+    fill_layers(q, p);
     auto c = make_cpu_solver(p);
     auto g = make_cuda_solver(p);
+    const Collider ball = moving_ball(p.dx);
+    c->set_colliders({ball}); g->set_colliders({ball});
     c->upload(q); g->upload(q);
-    c->advance(0.05f); g->advance(0.05f);
+    c->advance(0, 0.05); g->advance(0, 0.05);
     c->download(a); g->download(b);
     double worst = 0;
     for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, (double)length(a.x[i] - b.x[i]));
@@ -183,8 +444,10 @@ static void test_cuda_matches_cpu() {
 int main(int argc, char** argv) {
     use_cuda = argc > 1 && std::string(argv[1]) == "cuda";
     try {
-        if (!use_cuda) { test_svd(); test_projection(); test_checkpoint(); }
+        if (!use_cuda) { test_svd(); test_projection(); test_sdf(); test_mud_flow(); test_water(); test_checkpoint(); test_sparse(); }
         test_conservation();
+        test_materials();
+        test_colliders();
         test_collapse();
         if (use_cuda) test_cuda_matches_cpu();
     } catch (const std::exception& e) {

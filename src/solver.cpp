@@ -10,15 +10,18 @@
 
 namespace mpm {
 
-void Particles::add(Vec3 position, Vec3 velocity) {
+void Particles::add(Vec3 position, Vec3 velocity, int material_index) {
     x.push_back(position);
     v.push_back(velocity);
     C.push_back(zero3());
     F.push_back(identity3());
-    volume.push_back(0);
+    state.push_back(0);
+    material.push_back(material_index);
 }
 
-Params make_params(Vec3 size, float dx, float density, SandParams sand) {
+Params make_params(Vec3 size, float dx, const std::vector<Material>& materials) {
+    if (materials.empty() || materials.size() > MAX_MATERIALS)
+        throw std::invalid_argument("1 to 4 materials are supported");
     if (!(dx > 0) || !(size.x > 0) || !(size.y > 0) || !(size.z > 0))
         throw std::invalid_argument("dx and box size must be positive");
     Params p{};
@@ -31,26 +34,42 @@ Params make_params(Vec3 size, float dx, float density, SandParams sand) {
     p.size = {c[0] * dx, c[1] * dx, c[2] * dx};
     p.gravity = {0, -9.81f, 0};
     p.volume = dx * dx * dx / 8.0f;
-    p.mass = p.volume * density;
     p.wall_friction = 0.6f;
     p.walls = 1;
-    p.sand = sand;
+    for (const Material& m : materials) p.materials[p.material_count++] = m;
     return p;
 }
 
-int Solver::advance(float seconds) {
-    const float density = params_.mass / params_.volume;
-    const float sound = std::sqrt((params_.sand.lambda + 2 * params_.sand.mu) / density);
-    double left = seconds;
+void Solver::set_colliders(std::vector<Collider> c) {
+    if (c.size() > MAX_COLLIDERS) throw std::invalid_argument("too many colliders");
+    colliders_ = std::move(c);
+}
+
+ColliderSet Solver::collider_views(double time, double dt) const {
+    ColliderSet s{};
+    for (const Collider& c : colliders_) s.item[s.count++] = c.view(time, dt);
+    return s;
+}
+
+int Solver::advance(double time, double seconds) {
+    const double end = time + seconds;
     int steps = 0;
-    while (left > 1e-9) {
-        const float speed = max_speed();
+    while (end - time > 1e-9) {
+        float speed = max_signal();
         if (!std::isfinite(speed)) throw std::runtime_error("simulation diverged");
+        if (speed <= 0) return steps;  // no particles
+        // A collider may not cross 0.4 of a cell either; look one long step ahead.
+        const double probe = std::min(end - time, 0.4 * params_.dx / speed);
+        const float grains = speed;
+        for (const Collider& c : colliders_) {
+            const ColliderView w = c.view(time, probe);
+            speed = std::max(speed, grains + length(w.v) + length(w.omega) * c.radius);
+        }
         // 0.4 of a cell per step for the material wave and the motion together.
-        const double limit = 0.4 * params_.dx / (sound + speed);
-        const double dt = left / std::ceil(left / limit);
-        step((float)dt);
-        left -= dt;
+        const double limit = 0.4 * params_.dx / speed;
+        const double dt = (end - time) / std::ceil((end - time) / limit);
+        step(time, (float)dt);
+        time += dt;
         ++steps;
     }
     return steps;
@@ -60,39 +79,71 @@ namespace {
 
 class CpuSolver final : public Solver {
 public:
-    explicit CpuSolver(const Params& p)
-        : Solver(p), grid_((size_t)p.nx * p.ny * p.nz) {}
+    CpuSolver(const Params& p, bool sparse) : Solver(p) {
+        if (sparse) table_.assign((size_t)table_size(p), -1);
+        else grid_.resize((size_t)p.nx * p.ny * p.nz);
+    }
     void upload(const Particles& q) override { q_ = q; }
     void download(Particles& q) override { q = q_; }
-    float max_speed() override {
-        float s = 0;
-        for (Vec3 v : q_.v) {
-            const float d = dot(v, v);
-            if (!(d <= s)) s = d;  // keeps NaN
-            if (d != d) return d;
-        }
-        return std::sqrt(s);
+    void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) override {
+        push_ = push;
+        damp_ = damp;
     }
-    void step(float dt) override {
-        std::fill(grid_.begin(), grid_.end(), Node{0, 0, 0, 0});
+    float max_signal() override {
+        float s = 0;
         const ParticleView q = q_.view();
+        for (long long i = 0; i < (long long)q_.size(); ++i) {
+            const float c = signal_speed(params_, q, i);
+            if (c != c) return c;  // NaN
+            s = std::max(s, c);
+        }
+        return s;
+    }
+    void step(double time, float dt) override {
+        ParticleView q = q_.view();
         const long long n = (long long)q_.size();
+        if (push_.size() == q_.size()) q.push = push_.data();
+        if (damp_.size() == q_.size()) q.damp = damp_.data();
+        const ColliderSet set = collider_views(time, dt);
+        const int* table = table_.empty() ? nullptr : table_.data();
+        if (table) {
+            for (long long b : active_) table_[(size_t)b] = -1;
+            active_.clear();
+            for (long long i = 0; i < n; ++i)
+                for_blocks(params_, make_stencil(params_, q.x[i]), [this](int, long long b) {
+                    if (table_[(size_t)b] >= 0) return;
+                    table_[(size_t)b] = (int)active_.size();
+                    active_.push_back(b);
+                });
+            grid_.resize(active_.size() * BLOCK_NODES);
+        }
+        std::fill(grid_.begin(), grid_.end(), Node{0, 0, 0, 0});
         Node* grid = grid_.data();
         for (long long i = 0; i < n; ++i)
-            p2g(params_, q, i, dt, [grid](long long k, Node a) {
+            p2g(params_, q, i, dt, table, [grid](long long k, Node a) {
                 Node& g = grid[k];
                 g.px += a.px; g.py += a.py; g.pz += a.pz; g.m += a.m;
             });
-        for (int k = 0; k < params_.nz; ++k)
-            for (int j = 0; j < params_.ny; ++j)
-                for (int i = 0; i < params_.nx; ++i)
-                    grid_node(params_, grid[node_index(params_, i, j, k)], i, j, k, dt);
-        for (long long i = 0; i < n; ++i) g2p(params_, q, i, dt, grid);
+        if (table) {
+            for (size_t s = 0; s < active_.size(); ++s)
+                for (int k = 0; k < BLOCK_NODES; ++k)
+                    sparse_grid_node(params_, grid[s * BLOCK_NODES + k], active_[s], k, dt, set);
+        } else {
+            for (int k = 0; k < params_.nz; ++k)
+                for (int j = 0; j < params_.ny; ++j)
+                    for (int i = 0; i < params_.nx; ++i)
+                        grid_node(params_, grid[node_index(params_, i, j, k)], i, j, k, dt, set);
+        }
+        for (long long i = 0; i < n; ++i) g2p(params_, q, i, dt, grid, table, set);
     }
 
 private:
     Particles q_;
     std::vector<Node> grid_;
+    std::vector<Vec3> push_;
+    std::vector<float> damp_;
+    std::vector<int> table_;        // empty when dense
+    std::vector<long long> active_;
 };
 
 struct File {
@@ -115,11 +166,13 @@ struct File {
     }
 };
 
-constexpr char MAGIC[8] = {'M', 'P', 'M', 'L', 'A', 'B', '0', '1'};
+constexpr char MAGIC[8] = {'M', 'P', 'M', 'L', 'A', 'B', '0', '3'};
 
 }  // namespace
 
-std::unique_ptr<Solver> make_cpu_solver(const Params& p) { return std::make_unique<CpuSolver>(p); }
+std::unique_ptr<Solver> make_cpu_solver(const Params& p, bool sparse) {
+    return std::make_unique<CpuSolver>(p, sparse);
+}
 
 #ifndef MPMLAB_CUDA
 std::unique_ptr<Solver> make_cuda_solver(const Params&) {
@@ -142,7 +195,8 @@ void save_checkpoint(const std::string& path, const State& s) {
     f.write(q.v.data(), n * sizeof(Vec3));
     f.write(q.C.data(), n * sizeof(Mat3));
     f.write(q.F.data(), n * sizeof(Mat3));
-    f.write(q.volume.data(), n * sizeof(float));
+    f.write(q.state.data(), n * sizeof(float));
+    f.write(q.material.data(), n * sizeof(int));
     f.close();
 }
 
@@ -166,32 +220,38 @@ State load_checkpoint(const std::string& path) {
     q.v.resize(n); f.read(q.v.data(), n * sizeof(Vec3));
     q.C.resize(n); f.read(q.C.data(), n * sizeof(Mat3));
     q.F.resize(n); f.read(q.F.data(), n * sizeof(Mat3));
-    q.volume.resize(n); f.read(q.volume.data(), n * sizeof(float));
+    q.state.resize(n); f.read(q.state.data(), n * sizeof(float));
+    q.material.resize(n); f.read(q.material.data(), n * sizeof(int));
+    if (s.params.material_count < 1 || s.params.material_count > MAX_MATERIALS)
+        throw std::runtime_error("corrupt checkpoint");
+    for (int m : q.material)
+        if (m < 0 || m >= s.params.material_count) throw std::runtime_error("corrupt checkpoint");
     return s;
 }
 
 void save_ply(const std::string& path, const Particles& q) {
     File f(path, "wb");
-    char head[256];
+    char head[320];
     const int len = std::snprintf(head, sizeof head,
         "ply\nformat binary_little_endian 1.0\nelement vertex %llu\n"
         "property float x\nproperty float y\nproperty float z\n"
-        "property float vx\nproperty float vy\nproperty float vz\nend_header\n",
+        "property float vx\nproperty float vy\nproperty float vz\nproperty int material\nend_header\n",
         (unsigned long long)q.size());
     f.write(head, (size_t)len);
-    std::vector<Vec3> rows(q.size() * 2);
-    for (size_t i = 0; i < q.size(); ++i) {
-        rows[2 * i] = q.x[i];
-        rows[2 * i + 1] = q.v[i];
-    }
-    f.write(rows.data(), rows.size() * sizeof(Vec3));
+    struct Row { Vec3 x, v; int material; };
+    static_assert(sizeof(Row) == 28, "PLY rows must be packed");
+    std::vector<Row> rows(q.size());
+    for (size_t i = 0; i < q.size(); ++i) rows[i] = {q.x[i], q.v[i], q.material[i]};
+    f.write(rows.data(), rows.size() * sizeof(Row));
     f.close();
 }
 
-void fill_box(Particles& q, const Params& p, Vec3 corner, Vec3 extent, unsigned seed) {
+void fill_box(Particles& q, const Params& p, Vec3 corner, Vec3 extent, unsigned seed, int material) {
     std::mt19937 rng(seed);
     const float h = p.dx * 0.5f;
-    auto jitter = [&] { return ((float)(rng() >> 8) / 16777216.0f - 0.5f) * 0.5f * h; };
+    // Anywhere inside its own eighth of a cell. A tidier lattice shows up as
+    // ridges once the material stretches, at any resolution.
+    auto jitter = [&] { return ((float)(rng() >> 8) / 16777216.0f - 0.5f) * h; };
     const int n[3] = {(int)std::lround(extent.x / h), (int)std::lround(extent.y / h),
                       (int)std::lround(extent.z / h)};
     for (int k = 0; k < n[2]; ++k)
@@ -199,7 +259,7 @@ void fill_box(Particles& q, const Params& p, Vec3 corner, Vec3 extent, unsigned 
             for (int i = 0; i < n[0]; ++i) {
                 const float a = jitter(), b = jitter(), c = jitter();
                 q.add({corner.x + (i + 0.5f) * h + a, corner.y + (j + 0.5f) * h + b,
-                       corner.z + (k + 0.5f) * h + c}, {0, 0, 0});
+                       corner.z + (k + 0.5f) * h + c}, {0, 0, 0}, material);
             }
 }
 

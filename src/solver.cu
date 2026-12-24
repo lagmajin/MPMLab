@@ -1,128 +1,258 @@
-// Dense-grid CUDA backend. It runs the same kernels as the CPU reference.
-#include <cuda_runtime.h>
+// Sparse-grid CUDA backend. It runs the same kernels as the CPU reference.
+//
+// Every step activates the 4^3 blocks that particles touch. Every SORT_EVERY
+// steps the particles are binned by block so that neighbors share cache lines.
+// Binning moves one attribute at a time through a scratch buffer, which costs
+// 40 bytes per particle instead of a second copy of the whole state.
+#include <algorithm>
+#include <climits>
 
-#include <stdexcept>
-#include <string>
-
+#include "cuda_buffer.h"
 #include "mpmlab/solver.h"
 
 namespace mpm {
 namespace {
 
-void check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-template <class T>
-struct Buffer {
-    T* data = nullptr;
-    size_t count = 0;
-    Buffer() = default;
-    Buffer(const Buffer&) = delete;
-    Buffer& operator=(const Buffer&) = delete;
-    ~Buffer() { cudaFree(data); }
-    void resize(size_t n) {
-        if (n == count) return;
-        cudaFree(data);
-        data = nullptr;
-        count = 0;
-        if (n) check(cudaMalloc(&data, n * sizeof(T)), "GPU allocation");
-        count = n;
-    }
-    void put(const std::vector<T>& v) {
-        resize(v.size());
-        if (count) check(cudaMemcpy(data, v.data(), count * sizeof(T), cudaMemcpyHostToDevice), "upload");
-    }
-    void get(std::vector<T>& v) const {
-        v.resize(count);
-        if (count) check(cudaMemcpy(v.data(), data, count * sizeof(T), cudaMemcpyDeviceToHost), "download");
-    }
-};
+constexpr int SORT_EVERY = 32;
 
 struct AtomicAdd {
     Node* grid;
-    __host__ __device__ void operator()(long long k, Node a) const {
-#ifdef __CUDA_ARCH__
+    __device__ void operator()(long long k, Node a) const {
         atomicAdd(&grid[k].px, a.px);
         atomicAdd(&grid[k].py, a.py);
         atomicAdd(&grid[k].pz, a.pz);
         atomicAdd(&grid[k].m, a.m);
-#else
-        (void)k; (void)a;
-#endif
     }
 };
 
-__global__ void p2g_kernel(Params p, ParticleView q, long long n, float dt, Node* grid) {
-    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-    if (i < n) p2g(p, q, i, dt, AtomicAdd{grid});
+// Claims a slot for a block the first time any thread touches it. When the
+// list is full the counter still advances, so the host learns the real need.
+struct Activate {
+    int* table;
+    long long* active;
+    int* count;
+    int capacity;
+    __device__ void operator()(int, long long block) const {
+        if (table[block] != -1) return;
+        if (atomicCAS(&table[block], -1, -2) != -1) return;
+        const int slot = atomicAdd(count, 1);
+        if (slot < capacity) {
+            active[slot] = block;
+            table[block] = slot;
+        }
+    }
+};
+
+#pragma nv_exec_check_disable
+template <class Fn>
+__device__ void touch(const Params& p, Vec3 x, Fn fn) { for_blocks(p, make_stencil(p, x), fn); }
+
+__global__ void release_kernel(int* table, const long long* active, int n) {
+    const long long i = thread_id();
+    if (i < n) table[active[i]] = -1;
 }
 
-__global__ void grid_kernel(Params p, Node* grid, long long n, float dt) {
-    const long long c = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-    if (c >= n) return;
-    const int i = (int)(c % p.nx);
-    const int j = (int)(c / p.nx % p.ny);
-    const int k = (int)(c / ((long long)p.nx * p.ny));
-    grid_node(p, grid[c], i, j, k, dt);
+__global__ void activate_kernel(Params p, const Vec3* x, long long n, Activate a) {
+    const long long i = thread_id();
+    if (i < n) touch(p, x[i], a);
 }
 
-__global__ void g2p_kernel(Params p, ParticleView q, long long n, float dt, const Node* grid) {
-    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-    if (i < n) g2p(p, q, i, dt, grid);
+__device__ int home_slot(const Params& p, const int* table, Vec3 x) {
+    const Stencil s = make_stencil(p, x);
+    return table[block_index(p, s.i >> 2, s.j >> 2, s.k >> 2)];
+}
+
+__global__ void histogram_kernel(Params p, const Vec3* x, long long n, const int* table, int* bins) {
+    const long long i = thread_id();
+    if (i < n) atomicAdd(&bins[home_slot(p, table, x[i])], 1);
+}
+
+__global__ void order_kernel(Params p, const Vec3* x, long long n, const int* table, int* offsets,
+                             int* order) {
+    const long long i = thread_id();
+    if (i < n) order[atomicAdd(&offsets[home_slot(p, table, x[i])], 1)] = (int)i;
+}
+
+template <class T>
+__global__ void gather_kernel(const T* from, const int* order, long long n, T* to) {
+    const long long i = thread_id();
+    if (i < n) to[i] = from[order[i]];
+}
+
+__global__ void identity_kernel(int* id, long long n) {
+    const long long i = thread_id();
+    if (i < n) id[i] = (int)i;
+}
+
+__global__ void p2g_kernel(Params p, ParticleView q, long long n, float dt, const int* table, Node* grid) {
+    const long long i = thread_id();
+    if (i < n) p2g(p, q, i, dt, table, AtomicAdd{grid});
+}
+
+__global__ void grid_kernel(Params p, Node* grid, const long long* active, long long nodes, float dt,
+                            ColliderSet set) {
+    const long long i = thread_id();
+    if (i < nodes)
+        sparse_grid_node(p, grid[i], active[i / BLOCK_NODES], (int)(i % BLOCK_NODES), dt, set);
+}
+
+__global__ void g2p_kernel(Params p, ParticleView q, long long n, float dt, const Node* grid,
+                           const int* table, ColliderSet set) {
+    const long long i = thread_id();
+    if (i < n) g2p(p, q, i, dt, grid, table, set);
 }
 
 // Non-negative floats order the same as their bits, and NaN or infinity sorts
 // above every finite value once the sign bit is cleared.
-__global__ void speed_kernel(const Vec3* v, long long n, int* best) {
-    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-    if (i < n) atomicMax(best, __float_as_int(dot(v[i], v[i])) & 0x7fffffff);
+__global__ void signal_kernel(Params p, ParticleView q, long long n, int* best) {
+    const long long i = thread_id();
+    if (i < n) atomicMax(best, __float_as_int(signal_speed(p, q, i)) & 0x7fffffff);
 }
-
-constexpr int BLOCK = 256;
-int blocks(long long n) { return (int)((n + BLOCK - 1) / BLOCK); }
 
 class CudaSolver final : public Solver {
 public:
     explicit CudaSolver(const Params& p) : Solver(p) {
-        nodes_ = (long long)p.nx * p.ny * p.nz;
-        grid_.resize((size_t)nodes_);
-        best_.resize(1);
+        table_.resize((size_t)table_size(p));
+        table_.fill_bytes(0xff);  // every entry becomes -1
+        counter_.resize(1);
+        reserve(4096);
     }
     void upload(const Particles& q) override {
-        x_.put(q.x); v_.put(q.v); C_.put(q.C); F_.put(q.F); volume_.put(q.volume);
+        if (q.size() > (size_t)INT_MAX) throw std::invalid_argument("too many particles");
+        x_.put(q.x); v_.put(q.v); C_.put(q.C); F_.put(q.F); state_.put(q.state);
+        material_.put(q.material);
+        const long long n = (long long)q.size();
+        id_.resize(q.size());
+        order_.resize(q.size());
+        scratch_.resize(q.size());
+        if (n) identity_kernel<<<groups(n), GROUP>>>(id_.data, n);
+        check(cudaGetLastError(), "upload");
+        since_sort_ = SORT_EVERY;
     }
+    // Restores the order the particles were uploaded in.
     void download(Particles& q) override {
-        x_.get(q.x); v_.get(q.v); C_.get(q.C); F_.get(q.F); volume_.get(q.volume);
+        std::vector<int> id;
+        id_.get(id);
+        fetch(x_, id, q.x); fetch(v_, id, q.v); fetch(C_, id, q.C); fetch(F_, id, q.F);
+        fetch(state_, id, q.state); fetch(material_, id, q.material);
     }
-    float max_speed() override {
-        if (!x_.count) return 0;
-        check(cudaMemset(best_.data, 0, sizeof(int)), "clear");
-        speed_kernel<<<blocks((long long)x_.count), BLOCK>>>(v_.data, (long long)x_.count, best_.data);
-        check(cudaGetLastError(), "speed kernel");
+    void set_colliders(std::vector<Collider> c) override {
+        Solver::set_colliders(std::move(c));
+        for (size_t i = 0; i < colliders_.size(); ++i) phi_[i].put(colliders_[i].phi);
+    }
+    void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) override {
+        push_.put(push);
+        damp_.put(damp);
+    }
+    float max_signal() override {
+        const long long n = (long long)x_.count;
+        if (!n) return 0;
+        counter_.fill_bytes(0);
+        signal_kernel<<<groups(n), GROUP>>>(params_, view(), n, counter_.data);
+        check(cudaGetLastError(), "signal kernel");
         float s = 0;
-        check(cudaMemcpy(&s, best_.data, sizeof s, cudaMemcpyDeviceToHost), "speed");
-        return sqrtf(s);
+        check(cudaMemcpy(&s, counter_.data, sizeof s, cudaMemcpyDeviceToHost), "speed");
+        return s;
     }
-    void step(float dt) override {
+    void step(double time, float dt) override {
         const long long n = (long long)x_.count;
         if (!n) return;
-        const ParticleView q{x_.data, v_.data, C_.data, F_.data, volume_.data};
-        check(cudaMemset(grid_.data, 0, (size_t)nodes_ * sizeof(Node)), "clear");
-        p2g_kernel<<<blocks(n), BLOCK>>>(params_, q, n, dt, grid_.data);
-        grid_kernel<<<blocks(nodes_), BLOCK>>>(params_, grid_.data, nodes_, dt);
-        g2p_kernel<<<blocks(n), BLOCK>>>(params_, q, n, dt, grid_.data);
+        activate(n);
+        if (since_sort_ >= SORT_EVERY) {
+            sort(n);
+            since_sort_ = 0;
+        }
+        ++since_sort_;
+        ColliderSet set = collider_views(time, dt);
+        for (int i = 0; i < set.count; ++i) set.item[i].phi = phi_[i].data;
+        const ParticleView q = view();
+        const long long nodes = (long long)blocks_ * BLOCK_NODES;
+        check(cudaMemset(grid_.data, 0, (size_t)nodes * sizeof(Node)), "clear grid");
+        p2g_kernel<<<groups(n), GROUP>>>(params_, q, n, dt, table_.data, grid_.data);
+        grid_kernel<<<groups(nodes), GROUP>>>(params_, grid_.data, active_.data, nodes, dt, set);
+        g2p_kernel<<<groups(n), GROUP>>>(params_, q, n, dt, grid_.data, table_.data, set);
         check(cudaGetLastError(), "step");
     }
 
 private:
-    long long nodes_ = 0;
+    ParticleView view() const {
+        return {x_.data, v_.data, C_.data, F_.data, state_.data, material_.data,
+                push_.count == x_.count ? push_.data : nullptr, damp_.count == x_.count ? damp_.data : nullptr,
+                id_.data};
+    }
+    void reserve(size_t blocks) {
+        active_.resize(blocks);
+        bins_.resize(blocks);
+        grid_.resize(blocks * BLOCK_NODES);
+    }
+    void activate(long long n) {
+        if (blocks_) release_kernel<<<groups(blocks_), GROUP>>>(table_.data, active_.data, blocks_);
+        for (;;) {
+            const int capacity = (int)active_.count;
+            counter_.fill_bytes(0);
+            activate_kernel<<<groups(n), GROUP>>>(
+                params_, x_.data, n, Activate{table_.data, active_.data, counter_.data, capacity});
+            check(cudaGetLastError(), "activate");
+            check(cudaMemcpy(&blocks_, counter_.data, sizeof(int), cudaMemcpyDeviceToHost), "block count");
+            if (blocks_ <= capacity) return;
+            // Blocks past the capacity hold -2 and are not in the list, so
+            // start from an empty table.
+            table_.fill_bytes(0xff);
+            reserve((size_t)blocks_ + blocks_ / 2);
+        }
+    }
+    void sort(long long n) {
+        bins_.fill_bytes(0);
+        histogram_kernel<<<groups(n), GROUP>>>(params_, x_.data, n, table_.data, bins_.data);
+        check(cudaGetLastError(), "histogram");
+        std::vector<int> bins((size_t)blocks_);
+        check(cudaMemcpy(bins.data(), bins_.data, bins.size() * sizeof(int), cudaMemcpyDeviceToHost), "bins");
+        // Slots are claimed in arbitrary order; lay the bins out along the
+        // block coordinate so that neighboring bins are close in memory.
+        std::vector<long long> active((size_t)blocks_);
+        check(cudaMemcpy(active.data(), active_.data, active.size() * sizeof(long long),
+                         cudaMemcpyDeviceToHost), "active blocks");
+        std::vector<int> by_position((size_t)blocks_);
+        for (int i = 0; i < blocks_; ++i) by_position[(size_t)i] = i;
+        std::sort(by_position.begin(), by_position.end(),
+                  [&](int a, int b) { return active[(size_t)a] < active[(size_t)b]; });
+        int total = 0;
+        for (int s : by_position) {
+            const int count = bins[(size_t)s];
+            bins[(size_t)s] = total;
+            total += count;
+        }
+        check(cudaMemcpy(bins_.data, bins.data(), bins.size() * sizeof(int), cudaMemcpyHostToDevice), "offsets");
+        order_kernel<<<groups(n), GROUP>>>(params_, x_.data, n, table_.data, bins_.data, order_.data);
+        reorder(x_, n); reorder(v_, n); reorder(C_, n); reorder(F_, n); reorder(state_, n);
+        reorder(material_, n); reorder(id_, n);
+        check(cudaGetLastError(), "sort");
+    }
+    template <class T>
+    void reorder(Buffer<T>& b, long long n) {
+        static_assert(sizeof(T) <= sizeof(Mat3), "scratch is too small");
+        T* tmp = reinterpret_cast<T*>(scratch_.data);
+        gather_kernel<T><<<groups(n), GROUP>>>(b.data, order_.data, n, tmp);
+        check(cudaMemcpy(b.data, tmp, b.count * sizeof(T), cudaMemcpyDeviceToDevice), "reorder");
+    }
+    template <class T>
+    static void fetch(const Buffer<T>& b, const std::vector<int>& id, std::vector<T>& out) {
+        std::vector<T> raw;
+        b.get(raw);
+        out.resize(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) out[(size_t)id[i]] = raw[i];
+    }
+
+    int blocks_ = 0;  // active blocks
+    int since_sort_ = SORT_EVERY;
     Buffer<Vec3> x_, v_;
-    Buffer<Mat3> C_, F_;
-    Buffer<float> volume_;
+    Buffer<Mat3> C_, F_, scratch_;
+    Buffer<Vec3> push_;
+    Buffer<float> state_, damp_;
+    Buffer<int> id_, material_, order_, table_, bins_, counter_;
+    Buffer<long long> active_;
     Buffer<Node> grid_;
-    Buffer<int> best_;
+    Buffer<float> phi_[MAX_COLLIDERS];
 };
 
 }  // namespace
