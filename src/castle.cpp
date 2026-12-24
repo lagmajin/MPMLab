@@ -121,8 +121,6 @@ int main(int argc, char** argv) try {
                 // Pores fill in about 0.15 s and drain back slowly to damp.
                 damp[i] += immersed[i] > 0.3f ? (1 - damp[i]) * std::min(1.0f, dt * immersed[i] / 0.15f)
                                               : (0.55f - damp[i]) * (damp[i] > 0.55f ? dt / 1.5f : 0.0f);
-                // Buoyancy of the solid grains, about 60 % of the volume.
-                push[i].y += 9.81f * 0.6f * 1000 / sand.density * immersed[i];
             }
             solver->set_coupling(push, damp);
             steps += solver->advance(time, dt);
@@ -146,8 +144,11 @@ int main(int argc, char** argv) try {
         view.haze_albedo = {0.97f, 0.98f, 0.98f};
         for (const WaterParticle& w : water.particles()) {
             view.water.push_back(w.x);
-            // Foam is drawn as a white volume.
-            if (w.air > 0.08f) view.haze.push_back({w.x, 0.9f * water_dx, 0.16f * w.air * water_dx * water_dx});
+        }
+        // Whitewater: small dense specks, finer than the water itself.
+        for (const FoamParticle& w : water.foam()) {
+            const float r = (w.kind == SPRAY ? 0.22f : 0.34f) * water_dx;
+            view.haze.push_back({w.x, r, 0.9f * r * r * std::min(1.0f, 3 * w.life)});
         }
         writer.add(tonemap(renderer->render(p, q.x, rest, view)), "castle", f);
         std::printf("frame %d/%d: %d sand steps, %zu water, simulate %.1f s, render %.1f s\n", f + 1, frames, steps,

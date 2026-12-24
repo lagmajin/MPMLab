@@ -447,6 +447,45 @@ static void test_water() {
         check(std::fabs(mean - 0.06) < 0.008, "FLIP pool center height, 0.06 m expected", mean);
         check(w.max_speed() < 0.35, "FLIP pool comes to rest (m/s)", w.max_speed());
     }
+    // Still water over and inside a sand bed pushes the grains up by buoyancy
+    // alone: 0.6 * 1000 / 1600 * g = 3.68 m/s^2.
+    {
+        Water w({0.4f, 0.4f, 0.2f}, 0.04f, false);
+        w.fill_box({0, 0, 0}, {0.4f, 0.24f, 0.2f}, {0, 0, 0}, 8);
+        const Params b = make_params({0.4f, 0.4f, 0.2f}, 0.04f, make_sand());
+        Particles q;
+        fill_box(q, b, {0, 0, 0}, {0.4f, 0.12f, 0.2f}, 6);
+        for (int i = 0; i < 600; ++i) w.step(0.005f, b, q, push, immersed);
+        double up = 0, side = 0;
+        int count = 0;
+        for (size_t i = 0; i < q.size(); ++i) {
+            if (q.x[i].y > 0.08f || q.x[i].y < 0.04f) continue;
+            up += push[i].y; side += std::fabs(push[i].x); ++count;
+        }
+        up /= count; side /= count;
+        check(std::fabs(up - 3.68) < 0.8, "buoyancy of submerged sand (m/s^2)", up);
+        check(side < 0.8, "no sideways push in still water (m/s^2)", side);
+    }
+    // Water behind a sand dike seeps through: some gets across, far less than
+    // without the dike.
+    {
+        auto across = [](bool dike) {
+            const Params b = make_params({0.8f, 0.4f, 0.2f}, 0.04f, make_sand());
+            Particles q;
+            if (dike) fill_box(q, b, {0.32f, 0, 0}, {0.12f, 0.32f, 0.2f}, 6);
+            Water w(b.size, 0.04f, false);
+            w.fill_box({0, 0, 0}, {0.32f, 0.24f, 0.2f}, {0, 0, 0}, 3);
+            std::vector<Vec3> a;
+            std::vector<float> wet;
+            for (int i = 0; i < 200; ++i) w.step(0.005f, b, q, a, wet);
+            double n = 0;
+            for (const WaterParticle& d : w.particles()) n += d.x.x > 0.44f;
+            return n / w.particles().size();
+        };
+        const double open = across(false), held = across(true);
+        std::printf("      share past the dike after 1 s: %.3f, without it %.3f\n", held, open);
+        check(held > 0.005 && held < 0.6 * open, "water seeps through a sand dike", held);
+    }
     // Damp sand stands as a wall; dry and flooded sand does not.
     auto height = [](float dampness) {
         Material m = make_sand();
