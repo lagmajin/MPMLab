@@ -68,6 +68,18 @@ ctest --test-dir build -C Release --output-on-failure
 - **湿り**: 湿った砂は粘着力で壁を保つ。間隙の約 1/4 が水のときに最も強く、乾くか水没すると失う。水に浸かると約 0.15 秒で飽和へ近づく。
 - **簡略化**: 砂の隙間の体積は水の圧力計算に入れていない。砂の中を流れる水の圧力と、毛管で吸い上がる水も計算しない。水面の屈折と吸収は描くが、水底の集光模様は出ない。
 
+## 沈む球と雪の跡
+
+`mpmdrop` は、重い球(石ほどの密度)と軽い球(木ほどの密度)を、雪と砂の床へ
+投げ込みます。球は材料を押し、材料に押し返されます。
+
+```
+mpmdrop --out drop.mp4          (CUDA)
+mpmdrop --backend cpu --dx 0.018 --width 854 --height 480 --samples 16 --fps 24
+```
+
+方式は [docs/theory/04-rigid-coupling.md](docs/theory/04-rigid-coupling.md) にあります。
+
 ## モデル
 
 - MLS-MPM、APIC、二次 B スプライン（27 節点）、float の加算

@@ -27,6 +27,8 @@ RenderParams make_render_params(const Params& p, const View& v) {
     r.width = v.width;
     r.height = v.height;
     r.frame = v.frame;
+    r.sphere_count = (int)std::min(v.spheres.size(), (size_t)MAX_SPHERES);
+    for (int i = 0; i < r.sphere_count; ++i) r.spheres[i] = v.spheres[(size_t)i];
     r.ball = v.ball;
     r.ball_radius = v.ball_radius;
     r.floor = v.floor;

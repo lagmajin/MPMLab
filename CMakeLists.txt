@@ -55,6 +55,8 @@ target_link_libraries(mpmlab PRIVATE mpmlab_core)
 
 add_executable(mpmfilm src/film.cpp)
 target_link_libraries(mpmfilm PRIVATE mpmlab_core)
+add_executable(mpmdrop src/drop.cpp)
+target_link_libraries(mpmdrop PRIVATE mpmlab_core)
 add_executable(mpmcastle src/castle.cpp)
 target_link_libraries(mpmcastle PRIVATE mpmlab_core)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT mpmfilm)

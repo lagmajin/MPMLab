@@ -26,6 +26,10 @@ struct Camera { Vec3 eye, target; float fov, aperture; };
 
 struct Cell { float density; Vec3 rest; float damp; };
 
+constexpr int MAX_SPHERES = 4;
+// Quarters of the surface alternate between two shades, so that rolling shows.
+struct Sphere { Vec3 c; float r; Mat3 R; Vec3 albedo; };
+
 struct RenderParams {
     int nx, ny, nz;       // splat grid
     int bx, by, bz;       // bricks of BRICK^3 cells
@@ -42,6 +46,8 @@ struct RenderParams {
     Vec3 floor;           // albedo
     Vec3 haze_albedo;
     float water_radius, water_volume;  // per water particle; radius 0 means no water
+    int sphere_count;
+    Sphere spheres[MAX_SPHERES];       // rigid bodies that move and turn
 };
 
 // A puff of dust: `area` is its optical cross-section, spread over `radius`.
@@ -333,7 +339,17 @@ MPM_HD float hit_ball(const RenderParams& p, Vec3 o, Vec3 d) {
     return t > 1e-4f ? t : -1;
 }
 
+MPM_HD float hit_sphere(const Sphere& s, Vec3 o, Vec3 d) {
+    const Vec3 c = o - s.c;
+    const float b = dot(c, d), q = b * b - dot(c, c) + s.r * s.r;
+    if (q < 0) return -1;
+    const float t = -b - sqrtf(q);
+    return t > 1e-4f ? t : -1;
+}
+
 MPM_HD bool occluded(const RenderParams& p, const Scene& s, Vec3 o, Vec3 d) {
+    for (int i = 0; i < p.sphere_count; ++i)
+        if (hit_sphere(p.spheres[i], o, d) > 0) return true;
     return hit_ball(p, o, d) > 0 || march(p, s, o, d, 1e9f) >= 0;
 }
 
@@ -348,6 +364,14 @@ MPM_HD bool intersect(const RenderParams& p, const Scene& s, Vec3 o, Vec3 d, Hit
     const float ball = hit_ball(p, o, d);
     if (ball > 0 && ball < hit.t)
         hit = {ball, normalize(o + d * ball - p.ball), {0.02f, 0.10f, 0.13f}, 0.05f, 0.18f};
+    for (int i = 0; i < p.sphere_count; ++i) {
+        const Sphere& b = p.spheres[i];
+        const float at = hit_sphere(b, o, d);
+        if (at <= 0 || at >= hit.t) continue;
+        const Vec3 n = normalize(o + d * at - b.c), local = mul_t(b.R, n);
+        const bool dark = ((local.x > 0) != (local.y > 0)) != (local.z > 0);
+        hit = {at, n, b.albedo * (dark ? 0.45f : 1.0f), 0.05f, 0.22f};
+    }
     const float t = march(p, s, o, d, hit.t);
     if (t >= 0) {
         const Look& l = p.look;

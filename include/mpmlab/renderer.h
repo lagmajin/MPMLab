@@ -20,6 +20,7 @@ struct View {
     std::vector<float> damp;      // per particle, or empty for dry
     std::vector<Vec3> water;      // water particles; may be empty
     float water_spacing;          // cell size of the water solver, 8 particles per cell
+    std::vector<Sphere> spheres;  // at most MAX_SPHERES
 };
 
 class Renderer {
