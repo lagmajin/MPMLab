@@ -40,7 +40,7 @@ public:
 
     Vec3 gravity = {0, -9.81f, 0};
     float drag = 250;        // 1/s where sand fills a cell
-    float foam_rate = 60;    // tracers per second from a fully aerated particle
+    float foam_rate = 600;   // tracers per second from a fully aerated particle
     size_t foam_limit = 200000;
     int iterations = 40;     // pressure sweeps
 

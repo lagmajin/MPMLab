@@ -48,6 +48,8 @@ int main(int argc, char** argv) try {
     float dx = 0.012f, water_dx = 0.02f, duration = 6, speed = 0.4f;
     int width = 1280, height = 720, samples = 64, fps = 30;
     bool dry = false;
+    int still = -1;
+    float foam = 2.2f, foam_rate = 600;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help") {
@@ -71,6 +73,9 @@ int main(int argc, char** argv) try {
         else if (a == "--samples") samples = std::stoi(v);
         else if (a == "--out") out = v;
         else if (a == "--frames") folder = v;
+        else if (a == "--still") still = std::stoi(v);       // draw only this frame
+        else if (a == "--foam") foam = std::stof(v);         // whitewater opacity
+        else if (a == "--foam-rate") foam_rate = std::stof(v);
         else throw std::invalid_argument("unknown option " + a);
     }
     if (backend != "cpu" && backend != "cuda") throw std::invalid_argument("unknown backend " + backend);
@@ -98,6 +103,7 @@ int main(int argc, char** argv) try {
     std::vector<Vec3> push(q.size(), Vec3{0, 0, 0});
 
     Water water(p.size, water_dx, true);
+    water.foam_rate = foam_rate;
     if (!dry) water.fill_box({0, 0, 0}, {0.50f, 0.38f, p.size.z}, {1.5f, 0, 0}, 5);
 
     auto solver = cuda ? make_cuda_solver(p) : make_cpu_solver(p, true);
@@ -128,6 +134,7 @@ int main(int argc, char** argv) try {
             time += dt;
         }
         const double sim = seconds_since(t0);
+        if (still >= 0 && f != still) continue;
         const auto t1 = std::chrono::steady_clock::now();
         View view{};
         view.look = {{0.56f, 0.40f, 0.235f}, 0.0f, 0.6f, 0.0022f, 0.28f, 0.30f, 0.004f, 1.0f, 0.18f};
@@ -147,8 +154,8 @@ int main(int argc, char** argv) try {
         }
         // Whitewater: small dense specks, finer than the water itself.
         for (const FoamParticle& w : water.foam()) {
-            const float r = (w.kind == SPRAY ? 0.22f : 0.34f) * water_dx;
-            view.haze.push_back({w.x, r, 0.9f * r * r * std::min(1.0f, 3 * w.life)});
+            const float r = (w.kind == SPRAY ? 0.14f : 0.20f) * water_dx;
+            view.haze.push_back({w.x, r, foam * r * r * std::min(1.0f, 3 * w.life)});
         }
         writer.add(tonemap(renderer->render(p, q.x, rest, view)), "castle", f);
         std::printf("frame %d/%d: %d sand steps, %zu water, simulate %.1f s, render %.1f s\n", f + 1, frames, steps,
