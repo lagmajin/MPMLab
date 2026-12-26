@@ -37,6 +37,9 @@ public:
     virtual ~Solver() = default;
     virtual void upload(const Particles&) = 0;
     virtual void download(Particles&) = 0;
+    // Absolute values in upload order. Scale persists until next upload, outside checkpoints.
+    virtual void exchange(const std::vector<float>& scale, const std::vector<Vec3>& velocity) = 0;
+    void snow_fast_path(bool on) { fast_ = on; }
     virtual float max_signal() = 0;  // largest signal_speed()
     // One step from `time`; advance() picks a stable dt.
     virtual void step(double time, float dt) = 0;
@@ -54,6 +57,8 @@ public:
 protected:
     explicit Solver(const Params& p) : params_(p) {}
     ColliderSet collider_views(double time, double dt) const;
+    bool fast_ = false;
+    static void validate_exchange(size_t n, const std::vector<float>& scale, const std::vector<Vec3>& velocity);
     Params params_;
     std::vector<Collider> colliders_;
     std::vector<RigidBody> bodies_;

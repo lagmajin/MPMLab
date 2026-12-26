@@ -33,6 +33,7 @@ struct ParticleView {
     const Vec3* push;     // extra acceleration, m/s^2
     const float* damp;    // filled share of the pores of sand, 0..1
     const int* id;
+    const float* volume_scale = nullptr; // external, upload order
 };
 
 struct Stencil { int i, j, k; float w[3][3]; float fx[3]; };
@@ -109,14 +110,15 @@ template <class Add>
 MPM_HD void p2g(const Params& p, const ParticleView& q, long long n, float dt, const int* table,
                 Add add) {
     const Material& mat = p.materials[q.material[n]];
-    const float mass = p.volume * mat.density;
+    const float volume = p.volume * (q.volume_scale ? q.volume_scale[q.id ? q.id[n] : n] : 1.f);
+    const float mass = volume * mat.density;
     Mat3 A = q.C[n];
     for (int a = 0; a < 3; ++a)
         for (int b = 0; b < 3; ++b) A.m[a][b] = (a == b ? 1.0f : 0.0f) + dt * A.m[a][b];
     Mat3 F = mul(A, q.F[n]);
     const Mat3 tau = update_stress(mat, q.C[n], dt, F, q.state[n], q.damp ? q.damp[q.id ? q.id[n] : n] : 0.0f);
     q.F[n] = F;
-    const float k = -dt * p.volume * 4.0f / (p.dx * p.dx);
+    const float k = -dt * volume * 4.0f / (p.dx * p.dx);
     for (int a = 0; a < 3; ++a)
         for (int b = 0; b < 3; ++b) A.m[a][b] = k * tau.m[a][b] + mass * q.C[n].m[a][b];
     const Stencil s = make_stencil(p, q.x[n]);

@@ -549,10 +549,29 @@ static void test_cuda_matches_cpu() {
     check(worst < 0.01 * p.dx, "CUDA vs CPU position difference (m)", worst);
 }
 
+static void test_exchange() {
+    Params p = make_params({.2f,.2f,.2f}, .01f, make_snow());
+    p.gravity = {};
+    auto solver = use_cuda ? make_cuda_solver(p) : make_cpu_solver(p);
+    Particles q;
+    q.add({.1f,.1f,.1f}, {});
+    q.add({.1f,.1f,.1f}, {});
+    solver->upload(q);
+    solver->step(0, 1e-5f);
+    solver->exchange({.5f,1.5f}, {{1,0,0},{-1,0,0}});
+    float ref = solver->max_signal();
+    solver->snow_fast_path(true);
+    check(solver->max_signal()==ref, "warp signal with partial warp", ref);
+    solver->step(1e-5,1e-5f);
+    solver->download(q);
+    check(std::abs(q.v[0].x+.5f)<1e-5f && std::abs(q.v[1].x+.5f)<1e-5f, "unequal mass exchange", q.v[0].x);
+}
+
 int main(int argc, char** argv) {
     use_cuda = argc > 1 && std::string(argv[1]) == "cuda";
     try {
         if (!use_cuda) { test_svd(); test_projection(); test_sdf(); test_mud_flow(); test_water(); test_checkpoint(); test_sparse(); }
+        test_exchange();
         test_conservation();
         test_materials();
         test_colliders();

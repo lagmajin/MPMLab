@@ -20,6 +20,13 @@ struct Skin {
         bond += mass / .03f;
     }
 };
+// Constant wind Stokes response. Eight equal shares at the corners are output only.
+MPM_HD float stokes_spread(float age, float diameter, float foot_gap, float bed_gap) {
+    float tau = 917 * diameter * diameter / (18 * 1.8e-5f);
+    float sigma = .28f * (age + tau * expm1f(-age / tau));
+    float limit = fminf(age * 1.5f, .8f * fmaxf(0, fminf(foot_gap, bed_gap)));
+    return fminf(fmaxf(0, sigma), limit / sqrtf(3.f));
+}
 struct Flake {
     Vec3 x, v, wind;
     MPM_HD void step(float dt, float d, Vec3 noise, bool drag, float rms) {

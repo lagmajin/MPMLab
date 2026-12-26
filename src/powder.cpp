@@ -1,5 +1,5 @@
 #include "mpmlab/powder.h"
-#include "mpmlab/mesh.h"
+#include "snow_bed.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -7,28 +7,20 @@
 #include <random>
 #include <stdexcept>
 using namespace mpm;
-using Clock = std::chrono::steady_clock;
-struct Column {
-    Vec3 x, v;
-    float compaction, rate;
-};
-struct Frame {
-    double t;
-    Column col[2000];
-};
 struct Packet {
     Flake f;
     int key, born;
     float mass, d;
     std::mt19937 rng;
 };
-static int tile(Vec3 x) { return std::clamp(int(x.x * 125), 0, 49) + 50 * std::clamp(int(x.z * 125), 0, 39); }
-static void simulate(const std::vector<Frame> &frames, const Collider &foot, std::string name, int mode) {
+
+static void simulate(std::vector<Frame> &frames, const Collider &foot, std::string name, int mode,
+                     SnowBed *bed = nullptr) {
     bool sparse = mode == 1;
     const int hz = mode == 7 ? 1920 : 960;
     int rays = sparse ? 1 : 8;
     std::ofstream out;
-    if (mode <= 1) {
+    if (!bed && mode <= 1) {
         out.open("build/" + name + (sparse ? ".low" : ".high"), std::ios::binary);
         out.exceptions(std::ios::badbit | std::ios::failbit);
     }
@@ -38,8 +30,16 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
     int events = 0, peak = 0;
     double emitted = 0, landed = 0, escaped = 0, maximum = 0;
     auto start = Clock::now();
+    std::ofstream children;
+    if (bed) {
+        children.open("build/" + name + ".flakes", std::ios::binary);
+        children.exceptions(std::ios::badbit | std::ios::failbit);
+        bed->advance(frames[0], 0);
+    }
     for (size_t k = 1; k < frames.size(); ++k) {
         auto &b = frames[k], &a = frames[k - 1];
+        if (bed)
+            bed->advance(b, a.t);
         float dt = float(b.t - a.t);
         auto collider = foot.view(a.t, dt);
         int sub = int(std::round(dt * hz));
@@ -67,6 +67,8 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
                         ++j;
                         continue;
                     }
+                    if (bed)
+                        bed->transfer(i, p.mass, p.f.v);
                     landing[i] += p.mass;
                     landed += p.mass;
                 }
@@ -103,6 +105,8 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
                     float d = (sparse ? 200.f : 95 + 30.f * r) * 1e-6f;
                     Vec3 v = c.v * .40f + Vec3{.28f * cosf(angle), .42f, .28f * sinf(angle)} * speed;
                     int key = (int(k) * 2000 + i) * 4 + ring;
+                    if (bed)
+                        bed->transfer(i, -m / (4 * rays), v);
                     air.push_back({{c.x + Vec3{0, .0004f, 0}, v, {}},
                                    key,
                                    int(k),
@@ -112,6 +116,8 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
                                                          (mode == 8 ? 1234567 : 0)))});
                 }
         }
+        if (bed)
+            bed->commit();
         int clear = 0;
         for (auto &p : air) {
             Vec3 normal;
@@ -120,8 +126,18 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
             if (x.y > .056f && x.y < .172f && x.x > .008f && x.x < .392f && x.z > .008f && x.z < .312f &&
                 p.f.v.y > .05f && dist > .008f)
                 ++clear;
+            if (bed) {
+                float age = float(b.t - frames[p.born].t);
+                float spread = stokes_spread(age, p.d, dist, x.y - b.col[tile(x)].x.y);
+                for (int j = 0; j < 8; ++j) {
+                    Vec3 child = x + Vec3{j & 1 ? spread : -spread, j & 2 ? spread : -spread,
+                                          j & 4 ? spread : -spread};
+                    float record[] = {float(b.t), child.x, child.y, child.z, p.mass * 64e-6f / 8};
+                    children.write((char *)record, sizeof(record));
+                }
+            }
             maximum = std::max(maximum, double(x.y));
-            if (mode <= 1) {
+            if (!bed && mode <= 1) {
                 float data[] = {float(k),
                                 float(p.key),
                                 p.d,
@@ -140,7 +156,7 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
         }
         peak = std::max(peak, clear);
     }
-    if (mode <= 1)
+    if (!bed && mode <= 1)
         out.flush();
     double deposited = 0, removed = 0;
     double flying = 0, rebond = 0, delta = 0, heel = 0;
@@ -164,13 +180,40 @@ static void simulate(const std::vector<Frame> &frames, const Collider &foot, std
         throw std::runtime_error("deposit mass");
     if ((!events && mode != 6) || fabs(emitted - landed - flying - escaped) > 1e-5 * emitted)
         throw std::runtime_error("mass/source");
+    if (bed) {
+        children.flush();
+        bed->report(frames.back(), std::chrono::duration<double>(Clock::now() - start).count(), emitted,
+                    landed, peak);
+        return;
+    }
     // kg/m^2 times 64 mm^2 to mg.
     printf("%s,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.5f,%.6f,%.6f,%.6f\n", name.c_str(), mode, events, peak,
            64 * emitted, 64 * landed, 64 * rebond, 64 * flying, 64 * escaped, 1000 * maximum, 1000 * delta,
            1000 * heel / count, std::chrono::duration<double>(Clock::now() - start).count());
     fflush(stdout);
 }
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && (std::string(argv[1]) == "live" || std::string(argv[1]) == "reverse")) {
+        puts("shape,variant,steps,solve_s,total_s,heel_mm,mg,landed_mg,peak,mass_error_mg,momentum_error_Ns,"
+             "exchange_Ns");
+        for (int shape : {1, 2})
+            for (int order : {0, 1, 2}) {
+                int v = std::string(argv[1]) == "live" ? order : 2-order;
+                SnowBed bed(shape, v);
+                std::vector<Frame> frames;
+                for (int f = 0; f <= 39; ++f) {
+                    int n = f >= 19 && f <= 24 ? 8 : 1;
+                    for (int j = 1; j <= n; ++j) {
+                        frames.emplace_back();
+                        frames.back().t = (f - 1 + double(j) / n) / 30.;
+                    }
+                }
+                simulate(frames, bed.foot, "live" + std::to_string(shape) + std::to_string(v), 1, &bed);
+            }
+        return 0;
+    }
+    if (argc != 1)
+        return 2;
     puts("case,mode,events,clear_peak,mg,landed_mg,bound_mg,air_mg,exit_mg,max_y_mm,max_change_mm,heel_"
          "change_mm,seconds");
     for (std::string name : {"train", "held"}) {

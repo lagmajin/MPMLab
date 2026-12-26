@@ -120,9 +120,19 @@ __global__ void g2p_kernel(Params p, ParticleView q, long long n, float dt, cons
 
 // Non-negative floats order the same as their bits, and NaN or infinity sorts
 // above every finite value once the sign bit is cleared.
-__global__ void signal_kernel(Params p, ParticleView q, long long n, int* best) {
+__global__ void signal_kernel(Params p, ParticleView q, long long n, int* best, bool warp) {
     const long long i = thread_id();
-    if (i < n) atomicMax(best, __float_as_int(signal_speed(p, q, i)) & 0x7fffffff);
+    int bits = i < n ? __float_as_int(signal_speed(p, q, i)) & 0x7fffffff : 0;
+    if (warp) {
+        for (int offset = 16; offset; offset /= 2)
+            bits = max(bits, __shfl_down_sync(0xffffffffu, bits, offset));
+        if (threadIdx.x % 32) return;
+    }
+    if (i < n) atomicMax(best, bits);
+}
+__global__ void update_velocity(Vec3* v, const Vec3* incoming, const int* id, long long n) {
+    const auto i = thread_id();
+    if (i < n) v[i] = incoming[id[i]];
 }
 
 class CudaSolver final : public Solver {
@@ -136,6 +146,7 @@ public:
     }
     void upload(const Particles& q) override {
         if (q.size() > (size_t)INT_MAX) throw std::invalid_argument("too many particles");
+        scale_.resize(0);
         x_.put(q.x); v_.put(q.v); C_.put(q.C); F_.put(q.F); state_.put(q.state);
         material_.put(q.material);
         const long long n = (long long)q.size();
@@ -144,7 +155,7 @@ public:
         scratch_.resize(q.size());
         if (n) identity_kernel<<<groups(n), GROUP>>>(id_.data, n);
         check(cudaGetLastError(), "upload");
-        since_sort_ = SORT_EVERY;
+        since_sort_ = INT_MAX;
     }
     // Restores the order the particles were uploaded in.
     void download(Particles& q) override {
@@ -165,11 +176,18 @@ public:
         push_.put(push);
         damp_.put(damp);
     }
+    void exchange(const std::vector<float>& scale, const std::vector<Vec3>& v) override {
+        validate_exchange(x_.count, scale, v);
+        scale_.put(scale);
+        incoming_.put(v);
+        if (!v.empty()) update_velocity<<<groups(v.size()), GROUP>>>(v_.data, incoming_.data, id_.data, v.size());
+        check(cudaGetLastError(), "exchange velocity");
+    }
     float max_signal() override {
         const long long n = (long long)x_.count;
         if (!n) return 0;
         counter_.fill_bytes(0);
-        signal_kernel<<<groups(n), GROUP>>>(params_, view(), n, counter_.data);
+        signal_kernel<<<groups(n), GROUP>>>(params_, view(), n, counter_.data, fast_);
         check(cudaGetLastError(), "signal kernel");
         float s = 0;
         check(cudaMemcpy(&s, counter_.data, sizeof s, cudaMemcpyDeviceToHost), "speed");
@@ -179,7 +197,7 @@ public:
         const long long n = (long long)x_.count;
         if (!n) return;  // bodies only move together with particles here
         activate(n);
-        if (since_sort_ >= SORT_EVERY) {
+        if (since_sort_ >= (fast_ ? 512 : SORT_EVERY)) {
             sort(n);
             since_sort_ = 0;
         }
@@ -228,7 +246,7 @@ private:
     ParticleView view() const {
         return {x_.data, v_.data, C_.data, F_.data, state_.data, material_.data,
                 push_.count == x_.count ? push_.data : nullptr, damp_.count == x_.count ? damp_.data : nullptr,
-                id_.data};
+                id_.data, scale_.data};
     }
     void reserve(size_t blocks) {
         active_.resize(blocks);
@@ -297,8 +315,8 @@ private:
     int since_sort_ = SORT_EVERY;
     Buffer<Vec3> x_, v_;
     Buffer<Mat3> C_, F_, scratch_;
-    Buffer<Vec3> push_;
-    Buffer<float> state_, damp_;
+    Buffer<Vec3> push_, incoming_;
+    Buffer<float> state_, damp_, scale_;
     Buffer<int> id_, material_, order_, table_, bins_, counter_;
     Buffer<long long> active_;
     Buffer<Node> grid_;

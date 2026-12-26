@@ -10,6 +10,13 @@
 
 namespace mpm {
 
+void Solver::validate_exchange(size_t n, const std::vector<float>& scale, const std::vector<Vec3>& velocity) {
+    if (scale.size() != n || velocity.size() != n) throw std::invalid_argument("exchange size");
+    for (size_t i = 0; i < n; ++i)
+        if (!(scale[i] > 0) || !std::isfinite(scale[i]) || !std::isfinite(dot(velocity[i], velocity[i])))
+            throw std::invalid_argument("exchange state");
+}
+
 void Particles::add(Vec3 position, Vec3 velocity, int material_index) {
     x.push_back(position);
     v.push_back(velocity);
@@ -97,7 +104,12 @@ public:
         if (sparse) table_.assign((size_t)table_size(p), -1);
         else grid_.resize((size_t)p.nx * p.ny * p.nz);
     }
-    void upload(const Particles& q) override { q_ = q; }
+    void upload(const Particles& q) override { q_ = q; scale_.clear(); }
+    void exchange(const std::vector<float>& scale, const std::vector<Vec3>& v) override {
+        validate_exchange(q_.size(), scale, v);
+        scale_ = scale;
+        q_.v = v;
+    }
     void download(Particles& q) override { q = q_; }
     void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) override {
         push_ = push;
@@ -116,6 +128,7 @@ public:
     void step(double time, float dt) override {
         ParticleView q = q_.view();
         const long long n = (long long)q_.size();
+        if (!scale_.empty()) q.volume_scale = scale_.data();
         if (push_.size() == q_.size()) q.push = push_.data();
         if (damp_.size() == q_.size()) q.damp = damp_.data();
         ColliderSet set = collider_views(time, dt);
@@ -179,7 +192,7 @@ private:
     Particles q_;
     std::vector<Node> grid_;
     std::vector<Vec3> push_;
-    std::vector<float> damp_;
+    std::vector<float> damp_, scale_;
     std::vector<int> table_;        // empty when dense
     std::vector<long long> active_;
 };
