@@ -67,6 +67,12 @@ ColliderSet Solver::collider_views(double time, double dt) const {
     return s;
 }
 
+void Solver::snow_pipeline(bool graph, bool device_sort) {
+    if (graph || device_sort)
+        throw std::invalid_argument("requires CUDA");
+}
+ParticleView Solver::snow_device_view(float*&) { throw std::invalid_argument("requires CUDA"); }
+
 void Solver::snow_schedule(bool batch, bool reuse) {
     if (batch || reuse) throw std::invalid_argument("requires CUDA");
 }

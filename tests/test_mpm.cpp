@@ -573,18 +573,25 @@ static void test_schedule() {
     Particles q, ref;
     for (int j = 0; j < 37; ++j)
         q.add({.032f + .004f * (j % 6), .056f + .004f * (j / 6), .081f}, {1.6f, 0, 0});
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < 7; ++mode) {
         auto s = make_cuda_solver(p);
         s->snow_fast_path(true);
-        s->snow_schedule(mode & 1, mode & 2);
+        s->snow_schedule(mode >= 4 || (mode & 1), mode >= 4 || (mode & 2));
+        if (mode >= 4)
+            s->snow_pipeline(mode != 5, mode != 4);
         for (int run = 0; run < 2; ++run) {
             s->upload(q);
             int steps = s->advance(0, .023);
+            if (mode >= 4) {
+                Particles part;
+                s->download(part);
+                s->exchange(std::vector<float>(q.size(), 1), part.v);
+            }
             steps += s->advance(.023, .037);
             auto stats = s->schedule_stats();
-            if (mode & 1)
+            if (mode >= 4 || (mode & 1))
                 check(stats.batches > 0 && stats.batches < steps, "batch completion reads", stats.batches);
-            if (mode & 2)
+            if (mode >= 4 || (mode & 2))
                 check(stats.inserted > stats.removed && stats.removed > 0 &&
                           stats.active_sum > stats.inserted,
                       "incremental retirement of vacated blocks", stats.removed);

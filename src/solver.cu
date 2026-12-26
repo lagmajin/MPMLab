@@ -136,6 +136,7 @@ __global__ void update_velocity(Vec3* v, const Vec3* incoming, const int* id, lo
 }
 
 #include "snow_batch.cuh"
+#include "snow_graph.cuh"
 
 class CudaSolver final : public Solver {
 public:
@@ -159,16 +160,38 @@ public:
         batch_ = batch;
         reuse_ = reuse;
     }
-    void update_blocks(int n, int *count, const Batch *b) {
+    bool captured_fast_ = false, graph_ = false, device_sort_ = false;
+    StepGraph single_, multi_;
+    void invalidate() {
+        single_.clear();
+        multi_.clear();
+    }
+    void snow_pipeline(bool graph, bool device_sort) override {
+        if (!batch_ || !reuse_ || x_.count || table_.count > 4096)
+            throw std::invalid_argument("select snow batch and reuse before pipeline and upload");
+        graph_ = graph;
+        device_sort_ = device_sort;
+    }
+    ParticleView snow_device_view(float*& scales) override {
+        if (!x_.count || scale_.count != x_.count)
+            throw std::logic_error("initialize scales before resident exchange");
+        scales = scale_.data;
+        return view();
+    }
+    void update_blocks(int n, int* count, const Batch* b, cudaStream_t stream = nullptr) {
         Changes c{stats_.data, previous_.data, refs_.data, marked_.data, list_.data, dirty_.data};
-        changed<<<groups(n), GROUP>>>(params_, view(), n, c, b);
-        reconcile<<<1, 1>>>(c, table_.data, active_.data, count, b);
+        changed<<<groups(n), GROUP, 0, stream>>>(params_, view(), n, c, b);
+        reconcile<<<1, 1, 0, stream>>>(c, table_.data, active_.data, count, b);
     }
     int advance(double time, double seconds) override {
         if (!batch_ || !x_.count)
             return Solver::advance(time, seconds);
         if (!bodies_.empty() || colliders_.size() > 1)
             throw std::invalid_argument("batch needs one translating collider or none");
+        if (graph_ && captured_fast_ != fast_) {
+            invalidate();
+            captured_fast_ = fast_;
+        }
         Track track{};
         if (!colliders_.empty()) {
             auto &keys = colliders_[0].motion;
@@ -186,8 +209,12 @@ public:
         Batch *d = batch_state_.data;
         while (end - time > 1e-9) {
             if (since_sort_ >= period) {
-                activate(n);
-                sort(n);
+                if (device_sort_)
+                    sort_device(n);
+                else {
+                    activate(n);
+                    sort(n);
+                }
                 since_sort_ = 0;
             }
             ++batches_;
@@ -203,22 +230,32 @@ public:
             // substep. Stop here for sorting, or enqueue a tail if necessary.
             int size = int(fmin(double(period - since_sort_), fmax(1., ceil((end - time) * rate_))));
             auto q = view();
-            for (int j = 0; j < size; ++j) {
-                signal_kernel<<<groups(n), GROUP>>>(params_, q, n, &d->speed, fast_);
-                tick<<<1, 1>>>(d, params_.dx, track);
+            auto submit = [&](cudaStream_t stream) {
+                signal_kernel<<<groups(n), GROUP, 0, stream>>>(params_, q, n, &d->speed, fast_);
+                tick<<<1, 1, 0, stream>>>(d, params_.dx, track);
                 if (reuse_)
-                    update_blocks(n, &d->blocks, d);
+                    update_blocks(n, &d->blocks, d, stream);
                 else {
-                    reset_slots<<<1, GROUP>>>(d, table_.data, active_.data);
-                    rebuild<<<groups(n), GROUP>>>(
+                    reset_slots<<<1, GROUP, 0, stream>>>(d, table_.data, active_.data);
+                    rebuild<<<groups(n), GROUP, 0, stream>>>(
                         params_, x_.data, n, d,
                         Activate{table_.data, active_.data, &d->blocks, int(active_.count)});
                 }
-                clear_nodes<<<nodes, GROUP>>>(grid_.data, d);
-                scatter_batch<<<groups(n), GROUP>>>(params_, q, n, d, table_.data, grid_.data);
-                nodes_batch<<<nodes, GROUP>>>(params_, grid_.data, active_.data, d);
-                gather_batch<<<groups(n), GROUP>>>(params_, q, n, d, table_.data, grid_.data);
-            }
+                clear_nodes<<<nodes, GROUP, 0, stream>>>(grid_.data, d);
+                scatter_batch<<<groups(n), GROUP, 0, stream>>>(params_, q, n, d, table_.data, grid_.data);
+                nodes_batch<<<nodes, GROUP, 0, stream>>>(params_, grid_.data, active_.data, d);
+                gather_batch<<<groups(n), GROUP, 0, stream>>>(params_, q, n, d, table_.data, grid_.data);
+            };
+            if (graph_) {
+                while (size >= 16) {
+                    multi_.run(16, submit);
+                    size -= 16;
+                }
+                while (size-- > 0)
+                    single_.run(1, submit);
+            } else
+                for (int j = 0; j < size; ++j)
+                    submit(nullptr);
             check(cudaGetLastError(), "snow batch");
             check(cudaMemcpy(&b, d, sizeof(b), cudaMemcpyDeviceToHost), "finish batch");
             if (b.steps <= 0 || b.t <= time)
@@ -234,6 +271,7 @@ public:
     void upload(const Particles &q) override {
         if (q.size() > (size_t)INT_MAX)
             throw std::invalid_argument("too many particles");
+        invalidate();
         batches_ = 0;
         rate_ = 5200;
         if (batch_)
@@ -272,6 +310,7 @@ public:
         fetch(state_, id, q.state); fetch(material_, id, q.material);
     }
     void set_colliders(std::vector<Collider> c) override {
+        invalidate();
         Solver::set_colliders(std::move(c));
         for (size_t i = 0; i < colliders_.size(); ++i) phi_[i].put(colliders_[i].phi);
     }
@@ -280,11 +319,14 @@ public:
         for (size_t i = 0; i < bodies_.size(); ++i) body_phi_[i].put(bodies_[i].shape.phi);
     }
     void set_coupling(const std::vector<Vec3>& push, const std::vector<float>& damp) override {
+        invalidate();
         push_.put(push);
         damp_.put(damp);
     }
     void exchange(const std::vector<float>& scale, const std::vector<Vec3>& v) override {
         validate_exchange(x_.count, scale, v);
+        if (scale_.count != scale.size())
+            invalidate();
         scale_.put(scale);
         incoming_.put(v);
         if (!v.empty()) update_velocity<<<groups(v.size()), GROUP>>>(v_.data, incoming_.data, id_.data, v.size());
@@ -382,6 +424,13 @@ private:
             reserve((size_t)blocks_ + blocks_ / 2);
         }
     }
+    void sort_device(int n) {
+        bins_.fill_bytes(0);
+        spatial_bins<<<groups(n), GROUP>>>(params_, x_.data, n, bins_.data, nullptr);
+        offsets<<<1, GROUP>>>(bins_.data, int(table_.count));
+        spatial_bins<<<groups(n), GROUP>>>(params_, x_.data, n, bins_.data, order_.data);
+        apply_order(n);
+    }
     void sort(long long n) {
         bins_.fill_bytes(0);
         histogram_kernel<<<groups(n), GROUP>>>(params_, x_.data, n, table_.data, bins_.data);
@@ -405,6 +454,9 @@ private:
         }
         check(cudaMemcpy(bins_.data, bins.data(), bins.size() * sizeof(int), cudaMemcpyHostToDevice), "offsets");
         order_kernel<<<groups(n), GROUP>>>(params_, x_.data, n, table_.data, bins_.data, order_.data);
+        apply_order(n);
+    }
+    void apply_order(long long n) {
         reorder(x_, n); reorder(v_, n); reorder(C_, n); reorder(F_, n); reorder(state_, n);
         reorder(material_, n); reorder(id_, n);
         check(cudaGetLastError(), "sort");

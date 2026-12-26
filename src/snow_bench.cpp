@@ -16,7 +16,8 @@ int main(int argc, char **argv) {
     solver->advance(0, .65);
     solver->download(base);
     std::vector<float> scales(base.size(), 1);
-    if (argc == 2 && std::string(argv[1]) == "schedule") {
+    bool pipeline = argc == 2 && std::string(argv[1]) == "pipeline";
+    if (pipeline || (argc == 2 && std::string(argv[1]) == "schedule")) {
         puts("trial,variant,steps,ms,rms_mm,max_mm,batches");
         Particles ref;
         for (int trial = -1; trial < 8; ++trial) {
@@ -24,7 +25,9 @@ int main(int argc, char **argv) {
                 int mode = trial < 0 ? j : (trial + (trial < 4 ? j : 3 - j)) % 4;
                 auto run = make_cuda_solver(p);
                 run->snow_fast_path(true);
-                run->snow_schedule(mode & 1, mode & 2);
+                run->snow_schedule(pipeline || (mode & 1), pipeline || (mode & 2));
+                if (pipeline)
+                    run->snow_pipeline(mode & 1, mode & 2);
                 run->set_colliders({c});
                 run->upload(base);
                 run->exchange(scales, base.v);
@@ -46,7 +49,7 @@ int main(int argc, char **argv) {
                 if (!std::isfinite(square))
                     return 2;
                 if (trial >= 0)
-                    printf("%d,%d,%d,%.4f,%.8f,%.8f,%lld\n", trial, mode + 2, steps, ms,
+                    printf("%d,%d,%d,%.4f,%.8f,%.8f,%lld\n", trial, mode + (pipeline ? 5 : 2), steps, ms,
                            sqrt(square / out.size()), peak, run->schedule_stats().batches);
                 fflush(stdout);
             }

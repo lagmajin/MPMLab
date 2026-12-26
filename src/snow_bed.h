@@ -1,5 +1,6 @@
 #pragma once
 #include "foot_scene.h"
+#include "mpmlab/powder.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -43,7 +44,10 @@ struct SnowBed {
         foot_scene(make_snow(35000, .2f, 150), 2, 2, shape, params, foot, q);
         solver = make_cuda_solver(params);
         solver->snow_fast_path(variant >= 2);
-        if (schedule)
+        if (variant >= 6) {
+            solver->snow_schedule(true, true);
+            solver->snow_pipeline(variant == 6 || variant == 9, variant == 7 || variant == 9);
+        } else if (schedule)
             solver->snow_schedule((variant - 2) & 1, (variant - 2) & 2);
         solver->set_colliders({foot});
         solver->upload(q);
@@ -103,20 +107,11 @@ struct SnowBed {
             if (!f.mass && !f.p[0] && !f.p[1] && !f.p[2])
                 continue;
             int j = owner[i];
-            double old = scale[j] * m0, target = old + f.mass;
-            if (!(target > 0))
+            double dm, dp;
+            if (!mix_powder(scale[j], q.v[j], m0, f.mass, f.p, dm, dp))
                 throw std::runtime_error("exhausted donor");
-            scale[j] = float(target / m0);
-            double actual = m0 * scale[j];
-            residualM += fabs(actual - target);
-            auto mix = [&](float &v, double dp) {
-                double p = old * v + dp;
-                v = float(p / actual);
-                residualP += fabs(actual * v - p);
-            };
-            mix(q.v[j].x, f.p[0]);
-            mix(q.v[j].y, f.p[1]);
-            mix(q.v[j].z, f.p[2]);
+            residualM += dm;
+            residualP += dp;
             changed = true;
             f = {};
         }
@@ -149,4 +144,5 @@ struct SnowBed {
     }
 };
 
+void resident_powder(SnowBed &, std::vector<Frame> &, const std::string &);
 } // namespace mpm

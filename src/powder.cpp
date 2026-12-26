@@ -49,7 +49,8 @@ static void simulate(std::vector<Frame> &frames, const Collider &foot, std::stri
             for (size_t j = 0; j < air.size();) {
                 auto &p = air[j];
                 std::normal_distribution<float> n;
-                Vec3 noise = {n(p.rng), n(p.rng), n(p.rng)};
+                Vec3 noise = bed && bed->variant == 10 ? wind_sample(p.key, unsigned(k), s)
+                                                       : Vec3{n(p.rng), n(p.rng), n(p.rng)};
                 p.f.step(h, p.d, noise, mode != 2, mode == 3 ? 0 : .28f);
                 auto &x = p.f.x;
                 if (x.x < 0 || x.z < 0 || x.x >= .4f || x.z >= .32f || x.y > .18f) {
@@ -57,10 +58,8 @@ static void simulate(std::vector<Frame> &frames, const Collider &foot, std::stri
                 } else {
                     Vec3 normal;
                     float gap = sample(view, x, normal);
-                    if (gap < 0) {
-                        x = x - normal * gap;
-                        p.f.v = p.f.v - normal * fminf(0, dot(p.f.v - view.v, normal));
-                    }
+                    if (gap < 0)
+                        p.f.contact(gap, normal, view.v);
                     int i = tile(x);
                     float surface = a.col[i].x.y + (b.col[i].x.y - a.col[i].x.y) * s / sub;
                     if (x.y > surface) {
@@ -100,10 +99,9 @@ static void simulate(std::vector<Frame> &frames, const Collider &foot, std::stri
             ++events;
             for (int ring = 0; ring < 4; ++ring)
                 for (int r = 0; r < rays; ++r) {
-                    float angle = ring * 1.57079633f + .5f;
                     // Stratified equal mass packets. Energy below that of the donor mass.
                     float d = (sparse ? 200.f : 95 + 30.f * r) * 1e-6f;
-                    Vec3 v = c.v * .40f + Vec3{.28f * cosf(angle), .42f, .28f * sinf(angle)} * speed;
+                    Vec3 v = eject(c.v, ring);
                     int key = (int(k) * 2000 + i) * 4 + ring;
                     if (bed)
                         bed->transfer(i, -m / (4 * rays), v);
@@ -193,15 +191,21 @@ static void simulate(std::vector<Frame> &frames, const Collider &foot, std::stri
     fflush(stdout);
 }
 int main(int argc, char **argv) {
-    bool schedule = argc == 2 && (std::string(argv[1]) == "schedule" || std::string(argv[1]) == "back");
+    bool pipeline = argc == 2 && (std::string(argv[1]) == "pipeline" || std::string(argv[1]) == "invert");
+    bool schedule =
+        pipeline || argc == 2 && (std::string(argv[1]) == "schedule" || std::string(argv[1]) == "back");
     if (schedule || (argc == 2 && (std::string(argv[1]) == "live" || std::string(argv[1]) == "reverse"))) {
         puts("shape,variant,steps,solve_s,total_s,heel_mm,mg,landed_mg,peak,mass_error_mg,momentum_error_Ns,"
              "exchange_Ns");
         for (int shape : {1, 2})
-            for (int order = 0; order < (schedule ? 4 : 3); ++order) {
+            for (int order = 0; order < (pipeline ? 6 : schedule ? 4 : 3); ++order) {
                 int v = std::string(argv[1]) == "live" ? order : 2 - order;
                 if (schedule)
                     v = std::string(argv[1]) == "schedule" ? order + 2 : 5 - order;
+                if (pipeline) {
+                    const int modes[] = {5, 6, 7, 10, 8, 9};
+                    v = modes[std::string(argv[1]) == "pipeline" ? order : 5 - order];
+                }
                 SnowBed bed(shape, v, schedule);
                 std::vector<Frame> frames;
                 for (int f = 0; f <= 39; ++f) {
@@ -211,9 +215,18 @@ int main(int argc, char **argv) {
                         frames.back().t = (f - 1 + double(j) / n) / 30.;
                     }
                 }
-                auto label =
-                    std::string(schedule ? "sched" : "live") + std::to_string(shape) + std::to_string(v);
-                simulate(frames, bed.foot, label, 1, &bed);
+                auto label = std::string(pipeline   ? "pipe"
+                                         : schedule ? "sched"
+                                                    : "live") +
+                             std::to_string(shape) + std::to_string(v);
+                if (v == 8 || v == 9) {
+#ifdef MPM_RESIDENT
+                    resident_powder(bed, frames, label);
+#else
+                    throw std::runtime_error("CUDA required");
+#endif
+                } else
+                    simulate(frames, bed.foot, label, 1, &bed);
                 if (schedule) {
                     std::ofstream out("build/" + label + ".height", std::ios::binary);
                     out.exceptions(std::ios::badbit | std::ios::failbit);

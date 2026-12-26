@@ -42,6 +42,9 @@ public:
     // Experimental CUDA scheduling for small domains, select before upload.
     struct ScheduleStats { long long batches=0, active_sum=0, inserted=0, removed=0; };
     virtual ScheduleStats schedule_stats() const { return {}; }
+    virtual void snow_pipeline(bool graph, bool device_sort);
+    // Experimental borrowed CUDA pointers. Reacquire after advancing or changing buffers.
+    virtual ParticleView snow_device_view(float*& scales);
     virtual void snow_schedule(bool batch, bool reuse);
     void snow_fast_path(bool on) { fast_ = on; }
     virtual float max_signal() = 0;  // largest signal_speed()
