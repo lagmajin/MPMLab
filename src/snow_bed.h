@@ -37,10 +37,14 @@ struct SnowBed {
     int steps = 0;
     double residualM = 0, residualP = 0, impulse = 0, solve = 0;
     int shape, variant;
-    SnowBed(int shape, int variant) : shape(shape), variant(variant) {
+    bool schedule;
+    SnowBed(int shape, int variant, bool schedule = false)
+        : shape(shape), variant(variant), schedule(schedule) {
         foot_scene(make_snow(35000, .2f, 150), 2, 2, shape, params, foot, q);
         solver = make_cuda_solver(params);
-        solver->snow_fast_path(variant == 2);
+        solver->snow_fast_path(variant >= 2);
+        if (schedule)
+            solver->snow_schedule((variant - 2) & 1, (variant - 2) & 2);
         solver->set_colliders({foot});
         solver->upload(q);
         scale.assign(q.size(), 1);
@@ -133,6 +137,12 @@ struct SnowBed {
         }
         printf("%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.9g,%.9g,%.9g\n", shape, variant, steps, solve, total,
                edge / 500 - heel / n, 64 * emitted, 64 * landed, peak, residualM * 1e6, residualP, impulse);
+        if (schedule) {
+            auto info = solver->schedule_stats();
+            fprintf(stderr, "%d,%d,%lld,%lld,%lld,%lld\n", shape, variant, info.batches, info.active_sum,
+                    info.inserted, info.removed);
+            fflush(stderr);
+        }
         fflush(stdout);
         if (variant && (residualM > 1e-3 * 64e-6 * emitted || residualP > 1e-3 * impulse || impulse <= 0))
             throw std::runtime_error("exchange residual");

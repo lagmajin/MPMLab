@@ -67,6 +67,10 @@ ColliderSet Solver::collider_views(double time, double dt) const {
     return s;
 }
 
+void Solver::snow_schedule(bool batch, bool reuse) {
+    if (batch || reuse) throw std::invalid_argument("requires CUDA");
+}
+
 int Solver::advance(double time, double seconds) {
     const double end = time + seconds;
     int steps = 0;

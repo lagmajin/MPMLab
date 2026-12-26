@@ -39,6 +39,10 @@ public:
     virtual void download(Particles&) = 0;
     // Absolute values in upload order. Scale persists until next upload, outside checkpoints.
     virtual void exchange(const std::vector<float>& scale, const std::vector<Vec3>& velocity) = 0;
+    // Experimental CUDA scheduling for small domains, select before upload.
+    struct ScheduleStats { long long batches=0, active_sum=0, inserted=0, removed=0; };
+    virtual ScheduleStats schedule_stats() const { return {}; }
+    virtual void snow_schedule(bool batch, bool reuse);
     void snow_fast_path(bool on) { fast_ = on; }
     virtual float max_signal() = 0;  // largest signal_speed()
     // One step from `time`; advance() picks a stable dt.
@@ -52,7 +56,7 @@ public:
     // The bodies as the last step left them, in host memory.
     const std::vector<RigidBody>& bodies() const { return bodies_; }
     // Advances from `time` by `seconds` with CFL-limited steps. Returns the count.
-    int advance(double time, double seconds);
+    virtual int advance(double time, double seconds);
 
 protected:
     explicit Solver(const Params& p) : params_(p) {}

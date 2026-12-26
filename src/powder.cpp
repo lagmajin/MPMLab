@@ -193,13 +193,16 @@ static void simulate(std::vector<Frame> &frames, const Collider &foot, std::stri
     fflush(stdout);
 }
 int main(int argc, char **argv) {
-    if (argc == 2 && (std::string(argv[1]) == "live" || std::string(argv[1]) == "reverse")) {
+    bool schedule = argc == 2 && (std::string(argv[1]) == "schedule" || std::string(argv[1]) == "back");
+    if (schedule || (argc == 2 && (std::string(argv[1]) == "live" || std::string(argv[1]) == "reverse"))) {
         puts("shape,variant,steps,solve_s,total_s,heel_mm,mg,landed_mg,peak,mass_error_mg,momentum_error_Ns,"
              "exchange_Ns");
         for (int shape : {1, 2})
-            for (int order : {0, 1, 2}) {
-                int v = std::string(argv[1]) == "live" ? order : 2-order;
-                SnowBed bed(shape, v);
+            for (int order = 0; order < (schedule ? 4 : 3); ++order) {
+                int v = std::string(argv[1]) == "live" ? order : 2 - order;
+                if (schedule)
+                    v = std::string(argv[1]) == "schedule" ? order + 2 : 5 - order;
+                SnowBed bed(shape, v, schedule);
                 std::vector<Frame> frames;
                 for (int f = 0; f <= 39; ++f) {
                     int n = f >= 19 && f <= 24 ? 8 : 1;
@@ -208,7 +211,16 @@ int main(int argc, char **argv) {
                         frames.back().t = (f - 1 + double(j) / n) / 30.;
                     }
                 }
-                simulate(frames, bed.foot, "live" + std::to_string(shape) + std::to_string(v), 1, &bed);
+                auto label =
+                    std::string(schedule ? "sched" : "live") + std::to_string(shape) + std::to_string(v);
+                simulate(frames, bed.foot, label, 1, &bed);
+                if (schedule) {
+                    std::ofstream out("build/" + label + ".height", std::ios::binary);
+                    out.exceptions(std::ios::badbit | std::ios::failbit);
+                    for (auto &frame : frames)
+                        for (auto &col : frame.col)
+                            out.write((char *)&col.x.y, sizeof(float));
+                }
             }
         return 0;
     }

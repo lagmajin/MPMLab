@@ -135,6 +135,8 @@ __global__ void update_velocity(Vec3* v, const Vec3* incoming, const int* id, lo
     if (i < n) v[i] = incoming[id[i]];
 }
 
+#include "snow_batch.cuh"
+
 class CudaSolver final : public Solver {
 public:
     explicit CudaSolver(const Params& p) : Solver(p) {
@@ -144,8 +146,113 @@ public:
         sums_.resize(MAX_COLLIDERS * BODY_SUMS);
         reserve(4096);
     }
-    void upload(const Particles& q) override {
-        if (q.size() > (size_t)INT_MAX) throw std::invalid_argument("too many particles");
+    ScheduleStats schedule_stats() const override {
+        ScheduleStats out{};
+        if (reuse_ && stats_.count)
+            check(cudaMemcpy(&out, stats_.data, sizeof(out), cudaMemcpyDeviceToHost), "schedule stats");
+        out.batches = batches_;
+        return out;
+    }
+    void snow_schedule(bool batch, bool reuse) override {
+        if (x_.count || table_.count > active_.count)
+            throw std::invalid_argument("select snow schedule before upload, at most 4096 blocks");
+        batch_ = batch;
+        reuse_ = reuse;
+    }
+    void update_blocks(int n, int *count, const Batch *b) {
+        Changes c{stats_.data, previous_.data, refs_.data, marked_.data, list_.data, dirty_.data};
+        changed<<<groups(n), GROUP>>>(params_, view(), n, c, b);
+        reconcile<<<1, 1>>>(c, table_.data, active_.data, count, b);
+    }
+    int advance(double time, double seconds) override {
+        if (!batch_ || !x_.count)
+            return Solver::advance(time, seconds);
+        if (!bodies_.empty() || colliders_.size() > 1)
+            throw std::invalid_argument("batch needs one translating collider or none");
+        Track track{};
+        if (!colliders_.empty()) {
+            auto &keys = colliders_[0].motion;
+            if (keys.empty() || keys.size() > 16)
+                throw std::invalid_argument("expected 1..16 translation keys");
+            for (auto &a : keys) {
+                if (a.q[0] || a.q[1] || a.q[2] || a.q[3] != 1)
+                    throw std::invalid_argument("batch does not support rotation");
+                track.pose[track.count++] = a;
+            }
+        }
+        int n = int(x_.count), steps = 0, period = fast_ ? 512 : SORT_EVERY;
+        const double end = time + seconds;
+        int nodes = groups(table_.count * BLOCK_NODES);
+        Batch *d = batch_state_.data;
+        while (end - time > 1e-9) {
+            if (since_sort_ >= period) {
+                activate(n);
+                sort(n);
+                since_sort_ = 0;
+            }
+            ++batches_;
+            Batch b{};
+            b.t = time;
+            b.end = end;
+            b.blocks = blocks_;
+            b.set = collider_views(time, 1e-5);
+            if (track.count)
+                b.set.item[0].phi = phi_[0].data;
+            check(cudaMemcpy(d, &b, sizeof(b), cudaMemcpyHostToDevice), "start batch");
+            // Predict launch count only. The device still evaluates CFL on each
+            // substep. Stop here for sorting, or enqueue a tail if necessary.
+            int size = int(fmin(double(period - since_sort_), fmax(1., ceil((end - time) * rate_))));
+            auto q = view();
+            for (int j = 0; j < size; ++j) {
+                signal_kernel<<<groups(n), GROUP>>>(params_, q, n, &d->speed, fast_);
+                tick<<<1, 1>>>(d, params_.dx, track);
+                if (reuse_)
+                    update_blocks(n, &d->blocks, d);
+                else {
+                    reset_slots<<<1, GROUP>>>(d, table_.data, active_.data);
+                    rebuild<<<groups(n), GROUP>>>(
+                        params_, x_.data, n, d,
+                        Activate{table_.data, active_.data, &d->blocks, int(active_.count)});
+                }
+                clear_nodes<<<nodes, GROUP>>>(grid_.data, d);
+                scatter_batch<<<groups(n), GROUP>>>(params_, q, n, d, table_.data, grid_.data);
+                nodes_batch<<<nodes, GROUP>>>(params_, grid_.data, active_.data, d);
+                gather_batch<<<groups(n), GROUP>>>(params_, q, n, d, table_.data, grid_.data);
+            }
+            check(cudaGetLastError(), "snow batch");
+            check(cudaMemcpy(&b, d, sizeof(b), cudaMemcpyDeviceToHost), "finish batch");
+            if (b.steps <= 0 || b.t <= time)
+                throw std::runtime_error("invalid batch CFL");
+            rate_ = b.steps / (b.t - time);
+            blocks_ = b.blocks;
+            steps += b.steps;
+            since_sort_ += b.steps;
+            time = b.t;
+        }
+        return steps;
+    }
+    void upload(const Particles &q) override {
+        if (q.size() > (size_t)INT_MAX)
+            throw std::invalid_argument("too many particles");
+        batches_ = 0;
+        rate_ = 5200;
+        if (batch_)
+            batch_state_.resize(1);
+        if (reuse_) {
+            table_.fill_bytes(0xff);
+            blocks_ = 0;
+            stats_.resize(1);
+            stats_.fill_bytes(0);
+            previous_.resize(q.size());
+            previous_.fill_bytes(0xff);
+            refs_.resize(table_.count);
+            refs_.fill_bytes(0);
+            marked_.resize(table_.count);
+            marked_.fill_bytes(0);
+            dirty_.resize(1);
+            dirty_.fill_bytes(0);
+            list_.resize(table_.count);
+        }
         scale_.resize(0);
         x_.put(q.x); v_.put(q.v); C_.put(q.C); F_.put(q.F); state_.put(q.state);
         material_.put(q.material);
@@ -254,6 +361,12 @@ private:
         grid_.resize(blocks * BLOCK_NODES);
     }
     void activate(long long n) {
+        if (reuse_) {
+            check(cudaMemcpy(counter_.data, &blocks_, sizeof(int), cudaMemcpyHostToDevice), "old blocks");
+            update_blocks(int(n), counter_.data, nullptr);
+            check(cudaMemcpy(&blocks_, counter_.data, sizeof(int), cudaMemcpyDeviceToHost), "new blocks");
+            return;
+        }
         if (blocks_) release_kernel<<<groups(blocks_), GROUP>>>(table_.data, active_.data, blocks_);
         for (;;) {
             const int capacity = (int)active_.count;
@@ -311,7 +424,14 @@ private:
         for (size_t i = 0; i < raw.size(); ++i) out[(size_t)id[i]] = raw[i];
     }
 
-    int blocks_ = 0;  // active blocks
+    bool batch_ = false, reuse_ = false;
+    double rate_ = 5200;
+    long long batches_ = 0;
+    Buffer<ScheduleStats> stats_;
+    Buffer<Batch> batch_state_;
+    Buffer<int3> previous_;
+    Buffer<int> refs_, marked_, dirty_, list_;
+    int blocks_ = 0; // active blocks
     int since_sort_ = SORT_EVERY;
     Buffer<Vec3> x_, v_;
     Buffer<Mat3> C_, F_, scratch_;

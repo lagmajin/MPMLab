@@ -43,5 +43,7 @@ function bench(path)
         median_ratio=median(a[:,2]./a[:,1]),wins=count(a[:,2].<a[:,1]),
         worst_rms_mm=maximum(r.rms_mm for r in data),max_mm=maximum(r.max_mm for r in data)))
 end
-verify(ARGS[1])
-length(ARGS)>1 && bench(ARGS[2])
+if abspath(PROGRAM_FILE)==@__FILE__
+    verify(ARGS[1])
+    length(ARGS)>1 && bench(ARGS[2])
+end

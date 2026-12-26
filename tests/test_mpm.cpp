@@ -567,10 +567,46 @@ static void test_exchange() {
     check(std::abs(q.v[0].x+.5f)<1e-5f && std::abs(q.v[1].x+.5f)<1e-5f, "unequal mass exchange", q.v[0].x);
 }
 
-int main(int argc, char** argv) {
+static void test_schedule() {
+    auto p = make_params({.24f, .16f, .16f}, .01f, make_snow(35000, .2f, 150));
+    p.gravity = {};
+    Particles q, ref;
+    for (int j = 0; j < 37; ++j)
+        q.add({.032f + .004f * (j % 6), .056f + .004f * (j / 6), .081f}, {1.6f, 0, 0});
+    for (int mode = 0; mode < 4; ++mode) {
+        auto s = make_cuda_solver(p);
+        s->snow_fast_path(true);
+        s->snow_schedule(mode & 1, mode & 2);
+        for (int run = 0; run < 2; ++run) {
+            s->upload(q);
+            int steps = s->advance(0, .023);
+            steps += s->advance(.023, .037);
+            auto stats = s->schedule_stats();
+            if (mode & 1)
+                check(stats.batches > 0 && stats.batches < steps, "batch completion reads", stats.batches);
+            if (mode & 2)
+                check(stats.inserted > stats.removed && stats.removed > 0 &&
+                          stats.active_sum > stats.inserted,
+                      "incremental retirement of vacated blocks", stats.removed);
+            Particles end;
+            s->download(end);
+            if (!mode && !run)
+                ref = end;
+            float peak = 0;
+            for (size_t i = 0; i < q.size(); ++i) {
+                float d = length(end.x[i] - ref.x[i]);
+                peak = std::isfinite(d) ? std::max(d, peak) : 1.f;
+            }
+            check(peak < .0001f, "schedule crossing blocks and reupload", peak);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
     use_cuda = argc > 1 && std::string(argv[1]) == "cuda";
     try {
         if (!use_cuda) { test_svd(); test_projection(); test_sdf(); test_mud_flow(); test_water(); test_checkpoint(); test_sparse(); }
+        if(use_cuda)test_schedule();
         test_exchange();
         test_conservation();
         test_materials();
