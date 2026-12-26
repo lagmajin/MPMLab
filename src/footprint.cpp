@@ -10,7 +10,7 @@ using namespace mpm;
 using Clock = std::chrono::steady_clock;
 
 // Repeat the mirrored beach footprint with the same displacement history.
-static int run(const char *name, Material mat, int stride, int kick, bool pairs = false) {
+static int run(const char *name, Material mat, int stride, int kick, bool pairs = false, int capture = 0) {
     const float dx = .004f * stride;
     auto p = make_params({.4f, .18f, .32f}, dx, mat);
     p.wall_friction = .72f;
@@ -24,7 +24,7 @@ static int run(const char *name, Material mat, int stride, int kick, bool pairs 
     c.radius = .16f;
     c.friction = .55f;
     c.phi.resize(c.nx * c.ny * c.nz);
-    std::ifstream input("build/other.bin", std::ios::binary);
+    std::ifstream input(capture == 2 ? "build/held.bin" : "build/other.bin", std::ios::binary);
     if (!input.read((char *)c.phi.data(), c.phi.size() * 4))
         return 2;
     c.motion = {{0, {.20f, .119f, .16f}, {0, 0, 0, 1}},   {.25, {.20f, .056f, .16f}, {0, 0, 0, 1}},
@@ -64,12 +64,44 @@ static int run(const char *name, Material mat, int stride, int kick, bool pairs 
         fields.open(std::string("build/") + name + std::to_string(stride * 4) + ".bin", std::ios::binary);
         fields.exceptions(std::ios::badbit | std::ios::failbit);
     }
+    if (capture) {
+        fields.open(std::string("build/") + name + ".surface", std::ios::binary);
+        fields.exceptions(std::ios::badbit | std::ios::failbit);
+    }
     auto start = Clock::now();
     for (int f = 0; f <= 39; ++f) {
         auto t = Clock::now();
-        if (f)
-            steps += solver->advance((f - 1) / 30., 1. / 30.);
-        solver->download(q);
+        int samples = capture && f >= 19 && f <= 24 ? 8 : 1;
+        for (int sub = 1; sub <= samples; ++sub) {
+            double time = (f - 1 + double(sub) / samples) / 30.;
+            if (f)
+                steps += solver->advance(time - 1. / (30 * samples), 1. / (30 * samples));
+            solver->download(q);
+            if (capture) {
+                struct Column {
+                    Vec3 x, v;
+                    float compression, strain;
+                };
+                Column col[2000] = {};
+                for (size_t k = 0; k < q.size(); ++k) {
+                    auto x = q.x[k];
+                    auto &r = col[std::clamp(int(x.x * 125), 0, 49) + 50 * std::clamp(int(x.z * 125), 0, 39)];
+                    if (x.y <= r.x.y)
+                        continue;
+                    auto &a = q.C[k].m;
+                    float rate = 0;
+                    for (int i = 0; i < 3; i++)
+                        for (int j = 0; j < 3; j++) {
+                            float d = .5f * (a[i][j] + a[j][i]);
+                            rate += d * d;
+                        }
+                    r = {x, q.v[k], -q.state[k], sqrtf(rate)};
+                }
+                static_assert(sizeof(Column) == 32);
+                fields.write((char *)&time, sizeof(time));
+                fields.write((char *)col, sizeof(col));
+            }
+        }
         solve += std::chrono::duration<double>(Clock::now() - t).count();
         if (pairs) {
             // Native raster. One height and one mean plastic state per column.
@@ -111,7 +143,7 @@ static int run(const char *name, Material mat, int stride, int kick, bool pairs 
             ++count[z][std::clamp(int(a.y * 125), 0, 23)][x];
             top[z][x] = std::max(top[z][x], a.y);
             ymax = std::max(ymax, a.y);
-            if (std::hypot(b.x - .1252f, b.z - .16f) < .016f) {
+            if (std::hypot(b.x - (capture == 2 ? .112f : .1252f), b.z - .16f) < .016f) {
                 ++n;
                 if (mat.model == SNOW) {
                     jp += q.state[i];
@@ -149,7 +181,7 @@ static int run(const char *name, Material mat, int stride, int kick, bool pairs 
                     ref += top[z][x];
                     ++nr;
                 }
-                if (std::hypot(8 * x + 4 - 125.2, 8 * z + 4 - 160) < 16) {
+                if (std::hypot(8 * x + 4 - (capture == 2 ? 112. : 125.2), 8 * z + 4 - 160) < 16) {
                     heel += top[z][x];
                     ++nh;
                 }
@@ -183,6 +215,10 @@ static int run(const char *name, Material mat, int stride, int kick, bool pairs 
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string(argv[1]) == "capture") {
+        auto snow = make_snow(35000, .2f, 150);
+        return run("train", snow, 2, 2, false, 1) || run("held", snow, 2, 2, false, 2);
+    }
     bool pairs = argc == 2 && std::string(argv[1]) == "pairs";
     if (!pairs && (argc > 3 || (argc == 3 && std::string(argv[2]) != "kick") ||
                    (argc >= 2 && std::string(argv[1]) != "4" && std::string(argv[1]) != "8")))

@@ -30,3 +30,4 @@ other=[(.85x+(i==8 ? 9 : 0),-1.08z,.87l,1.12w,i in (2,3) ? 1. : y,r)
        for (i,(x,z,l,w,y,r)) in enumerate(lobes)]
 mkpath("build")
 makefoot("build/other.bin",other)
+makefoot("build/held.bin",lobes)
