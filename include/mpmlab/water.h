@@ -1,7 +1,7 @@
 // FLIP water that trades momentum with an MPM sand solver.
 //
 // The particle and face transfers, the packing correction, the 96/4 FLIP/PIC
-// blend and the air tracer follow liquid/breaker.cpp of ShaderLabLiquid
+// blend and the air tracer follow liquid/breaker.cpp of FluidLab
 // (lagmajin), with run-time sizes and a red-black pressure sweep.
 #pragma once
 #include <random>

@@ -1,7 +1,7 @@
 # FLIP の水と MPM の砂
 
 水は FLIP (MAC 格子)、砂は MPM で解き、力をやり取りします。
-粒子と面の転送は ShaderLabLiquid の `Breaker` に合わせています。
+粒子と面の転送は FluidLab の `Breaker` に合わせています。
 
 ## 水の1ステップ
 

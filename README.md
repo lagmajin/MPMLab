@@ -61,7 +61,7 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\mpmcastle.exe --out castle.mp4
 ```
 
-砂は MPM、水は FLIP で計算し、互いに力を渡す。水の計算は [ShaderLabLiquid](https://github.com/lagmajin/ShaderLabLiquid) の `Breaker` の方式を、格子幅と領域を変えられる形で移したもの。`--backend cuda` でも水だけは CPU で動く。
+砂は MPM、水は FLIP で計算し、互いに力を渡す。水の計算は [FluidLab](https://github.com/lagmajin/FluidLab) の `Breaker` の方式を、格子幅と領域を変えられる形で移したもの。`--backend cuda` でも水だけは CPU で動く。
 
 - **抗力**: 水の格子の各面で、水と砂の相対速度を陰的に近づける。水が失った運動量は、そのまま砂の粒子に渡る。
 - **浮力**: 水に浸かった砂粒に加える。水への反作用は省く。

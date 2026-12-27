@@ -1,6 +1,6 @@
-# 物理シミュレーション共通連携仕様 v0.1.0
+# 物理シミュレーション共通連携仕様 v0.1.1
 
-対象は WindLab、ShaderLabLiquid、MPMLab、NeuralPhysicsLab。新規の連携と既存連携を変更する際の設計基準。現行ソルバーや保存データがすべて準拠しているという宣言ではない。API名は言語に依存しない論理名で、各言語の呼び出し規約・バイナリABIは別途定義する。
+対象は WindLab、FluidLab、MPMLab、NeuralPhysicsLab。新規の連携と既存連携を変更する際の設計基準。現行ソルバーや保存データがすべて準拠しているという宣言ではない。API名は言語に依存しない論理名で、各言語の呼び出し規約・バイナリABIは別途定義する。
 
 正本は WindLab の `docs/physics-interface.md`。他のリポジトリには同一版のコピーを置く。改訂時は正本で版を上げ、対象プロジェクトに同じ内容を反映し、SHA-256で照合する。個別の対応状況は各 AGENTS.md とアダプターの文書に書く。
 
@@ -71,7 +71,7 @@
 次は WindLab の既存 `results/wind.f32` を記述するTOML例。既存バイナリ自体にヘッダーはない。規則格子は世界軸に整列済み。
 
 ```toml
-version = "0.1.0"
+version = "0.1.1"
 field_id = "air.velocity_m_s"
 unit = "m/s"
 time_s = 4.12
